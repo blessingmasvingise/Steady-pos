@@ -180,13 +180,19 @@ function numberedMenu(rows) {
   return 'Reply with a number:\n' + rows.map((r, n) => `${n + 1}. ${r.title}`).join('\n');
 }
 
+// Settings pasted with the quotation marks from the key file still work
+function unquote(value) {
+  const v = String(value).trim();
+  return /^".*"$/s.test(v) ? v.slice(1, -1) : v;
+}
+
 function firestore(env) {
   if (!getApps().length) {
     initializeApp({
       credential: cert({
         projectId: env.FIREBASE_PROJECT_ID || 'steadycore-pos',
-        clientEmail: env.FIREBASE_CLIENT_EMAIL,
-        privateKey: env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') // Netlify keeps the line breaks as \n
+        clientEmail: unquote(env.FIREBASE_CLIENT_EMAIL),
+        privateKey: unquote(env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n') // Netlify keeps the line breaks as \n
       })
     });
   }
