@@ -4,7 +4,7 @@
 
 // ⚡ THE RELEASE TRAIN: When you push updates between the 16th and 20th, 
 // simply change this version number (e.g., 'v3.1') to force client phones to download the new code.
-const CACHE_NAME = 'steady-core-pos-cache-v18';
+const CACHE_NAME = 'steady-core-pos-cache-v19';
 
 // The files we want to save permanently to the phone's memory
 const ASSETS_TO_CACHE = [
@@ -15,6 +15,7 @@ const ASSETS_TO_CACHE = [
   '/manifest.json',
   '/icon-192.png',
   '/icon-512.png',
+  '/apple-touch-icon.png',
   // We also cache the external libraries so they load offline
   'https://cdn.jsdelivr.net/npm/chart.js', 
   'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js', // camera barcode scanner
