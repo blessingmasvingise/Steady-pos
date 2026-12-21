@@ -336,7 +336,10 @@
               <input type="email" id="loginEmail" placeholder="admin@steadycore.co.zw" class="dark-glass-input" style="margin-bottom: 15px;">
 
               <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">PASSWORD</div>
-              <input type="password" id="authPassword" placeholder="••••••••" class="dark-glass-input" style="margin-bottom: 25px;">
+              <input type="password" id="authPassword" placeholder="••••••••" class="dark-glass-input" style="margin-bottom: 8px;">
+              <div style="text-align: right; margin-bottom: 20px;">
+                <button type="button" id="forgotPasswordBtn" onclick="forgotPassword()" style="background: transparent; border: none; padding: 4px 0; color: var(--sc-cyan-bright); font-size: 0.85rem; text-decoration: underline; cursor: pointer;">Forgot password?</button>
+              </div>
 
               <button class="btn-primary" onclick="loginWithEmail()" style="width: 100%; padding: 16px; font-size: 1.1rem; border-radius: 8px; background-color: var(--sc-cyan); border: none; box-shadow: 0 0 15px rgba(0, 136, 255, 0.4); text-transform: uppercase; letter-spacing: 1px;">
                 Sign In

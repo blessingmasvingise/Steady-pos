@@ -696,6 +696,32 @@ async function loginWithEmail() {
     }
 }
 
+// Emails a link to choose a new password. The message is the same whether or not the email
+// has an account, so nobody can use this box to find out which emails are customers.
+async function forgotPassword() {
+  let email = document.getElementById('loginEmail').value.trim();
+  if (!email) {
+    email = (prompt("Enter the shop's email address. We'll send it a link to choose a new password:") || "").trim();
+    if (!email) return;
+    document.getElementById('loginEmail').value = email;
+  }
+  if (!navigator.onLine) return alert("Resetting a password needs an internet connection. Connect and try again.");
+
+  const btn = document.getElementById('forgotPasswordBtn');
+  btn.disabled = true;
+  try {
+    await firebase.auth().sendPasswordResetEmail(email);
+    alert(`If ${email} has a Steady Core POS account, a link to choose a new password is on its way.\n\nCheck the inbox and the spam folder. The link works for 1 hour.`);
+  } catch (e) {
+    if (e.code === 'auth/invalid-email') alert("That doesn't look like an email address. Check it and try again.");
+    else if (e.code === 'auth/user-not-found') alert(`If ${email} has a Steady Core POS account, a link to choose a new password is on its way.\n\nCheck the inbox and the spam folder. The link works for 1 hour.`);
+    else if (e.code === 'auth/too-many-requests') alert("Too many reset requests. Wait a few minutes and try again.");
+    else alert("Could not send the reset link: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function applyUserRoles(user) {
   const branchSelect = document.getElementById('activeBranch');
 
