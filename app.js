@@ -395,9 +395,10 @@ async function initializeSystemData(tenantId) {
     if(loginSelect) {
       loginSelect.innerHTML = '<option value="">-- Select Profile --</option>';
       systemUsers.filter(u => u.pin).forEach(u => {
-        loginSelect.innerHTML += `<option value="${u.id}">${u.name} (${u.role})</option>`;
+        loginSelect.innerHTML += `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)} (${escapeHtml(u.role)})</option>`;
       });
     }
+    checkStartingPins(); // the owner (signed in by email) replaces 1234 and other easy PINs
 
     if(document.getElementById('view-settings') && document.getElementById('view-settings').style.display === 'block'){
         loadSettingsUI();
@@ -513,6 +514,80 @@ function isPinLocked() {
   return localStorage.getItem('posPinLocked') === 'yes';
 }
 
+// ---------- PIN safety ----------
+// Every new shop's first profile starts with this PIN. It can't be used to log in: the owner
+// signs in with the shop email and is asked to choose a new one.
+const STARTING_PIN = "1234";
+const PIN_TRIES_ALLOWED = 5;
+const PIN_LOCK_MINUTES = 5;
+
+// Returns why a PIN is too easy to guess, or "" if it's fine
+function pinProblem(pin) {
+  pin = String(pin || "");
+  if (pin.length < 4) return "The PIN must be at least 4 characters long.";
+  if (/^(.)\1+$/.test(pin)) return "The PIN can't be the same character repeated (like 0000).";
+  if ("01234567890".includes(pin) || "09876543210".includes(pin)) return "The PIN can't be a simple run of numbers like 1234 or 4321.";
+  return "";
+}
+
+// Wrong PINs are counted on this device. After too many, the PIN screen waits a few minutes.
+function pinFailState() {
+  try { return JSON.parse(localStorage.getItem('posPinFails')) || { count: 0, until: 0 }; }
+  catch (e) { return { count: 0, until: 0 }; }
+}
+
+function pinLockMessage() {
+  const left = pinFailState().until - Date.now();
+  if (left <= 0) return "";
+  const minutes = Math.ceil(left / 60000);
+  return `Too many wrong PINs. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}, or sign in with the shop email.`;
+}
+
+function recordWrongPin() {
+  const state = pinFailState();
+  state.count += 1;
+  if (state.count % PIN_TRIES_ALLOWED === 0) state.until = Date.now() + PIN_LOCK_MINUTES * 60000;
+  localStorage.setItem('posPinFails', JSON.stringify(state));
+}
+
+function clearWrongPins() {
+  localStorage.removeItem('posPinFails');
+}
+
+// Signed in with the shop email: any profile still on the starting PIN (or another
+// easy one like 0000) must get a new PIN before it can be used at the till.
+let startingPinsChecked = false;
+function checkStartingPins() {
+  if (startingPinsChecked || isPinLocked() || !systemUsers.length) return;
+  startingPinsChecked = true;
+  setTimeout(replaceStartingPins, 600); // let the screen appear first
+}
+
+function replaceStartingPins() {
+  const weakUsers = systemUsers.filter(u => u.pin && (u.pin === STARTING_PIN || pinProblem(u.pin)));
+  for (const u of weakUsers) {
+    let message = `The profile "${u.name}" (${u.role}) uses the PIN ${u.pin}, which is too easy to guess.\n\nChoose a new PIN for it (at least 4 characters):`;
+    while (true) {
+      const newPin = prompt(message);
+      if (newPin === null) {
+        alert(u.pin === STARTING_PIN
+          ? `"${u.name}" can't log in with a PIN until it has a new one. You'll be asked again next time you sign in with the shop email.`
+          : `"${u.name}" keeps its PIN for now. You'll be asked again next time you sign in with the shop email.`);
+        return;
+      }
+      const problem = pinProblem(newPin.trim());
+      if (!problem) {
+        u.pin = newPin.trim();
+        db.collection('users').doc(u.id).update({ pin: u.pin })
+          .catch(e => alert(`Could not save the new PIN for "${u.name}": ${e.message}`));
+        alert(`New PIN saved for "${u.name}".`);
+        break;
+      }
+      message = problem + "\n\nChoose a new PIN for " + u.name + ":";
+    }
+  }
+}
+
 function showPinScreen() {
   toggleLoginView('pin');
   document.getElementById('loginUserSelect').value = '';
@@ -533,6 +608,8 @@ function systemLogout() {
 // The shop owner signed in with email and password: full access, no PIN needed
 function enterAsOwner() {
   localStorage.removeItem('posPinLocked');
+  clearWrongPins();
+  checkStartingPins();
   loggedInUser = "Admin";
   currentUserRole = "Admin";
   document.getElementById('authPassword').value = '';
@@ -547,10 +624,17 @@ function processLogin() {
   const pin = document.getElementById('loginPassword').value;
 
   if(!userId || !pin) return alert("Please select a profile and enter your PIN.");
+  const locked = pinLockMessage();
+  if (locked) return alert(locked);
 
   const user = systemUsers.find(u => u.id === userId);
-  
+
   if(user && user.pin === pin) {
+    if (pin === STARTING_PIN) {
+      document.getElementById('loginPassword').value = '';
+      return alert("This profile still has the starting PIN 1234, which anyone could guess.\n\nThe shop owner must sign in with the shop email once and choose a new PIN.");
+    }
+    clearWrongPins();
     localStorage.setItem('posPinLocked', 'yes');
     loggedInUser = user.name;
     currentUserRole = user.role;
@@ -566,7 +650,9 @@ function processLogin() {
         else switchView('dashboard');
     }
   } else {
-    alert("Incorrect Authorization Key (PIN).");
+    recordWrongPin();
+    document.getElementById('loginPassword').value = '';
+    alert(pinLockMessage() || "Incorrect Authorization Key (PIN).");
   }
 }
 
@@ -794,6 +880,8 @@ async function uiAddUser() {
   const branch = document.getElementById('newUserBranch').value;
 
   if(!name || !pin) return alert("Name and Password/PIN are required.");
+  const weak = pinProblem(pin);
+  if (weak) return alert(weak);
 
   const currentUser = firebase.auth().currentUser;
   if (!currentUser) {
@@ -2102,7 +2190,8 @@ async function submitCheckout() {
   }
 
   try {
-    const receiptId = `REC-${Date.now()}`;
+    // The random ending stops two tills (or two shops) that sell in the same millisecond from clashing
+    const receiptId = `REC-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
     const batch = db.batch();
     // Offline sales keep the time they were made; a server timestamp would record the upload time instead
     const saleTime = navigator.onLine ? firebase.firestore.FieldValue.serverTimestamp() : firebase.firestore.Timestamp.now();

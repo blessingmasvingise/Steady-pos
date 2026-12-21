@@ -1,0 +1,4 @@
+# Files kept in the repo for the team, not for visitors: answer "not found"
+/firestore.rules                      /index.html  404!
+/IntraCore-OmniStore.code-workspace   /index.html  404!
+/_redirects                           /index.html  404!
