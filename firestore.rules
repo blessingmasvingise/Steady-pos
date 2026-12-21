@@ -36,14 +36,11 @@ service cloud.firestore {
     // ---------- Shops ----------
 
     // Steady Core has approved this shop and it is not suspended.
-    // Switch-over: until the end of January 2027 a shop with no record yet is let in too,
-    // because phones still running the old app (cached offline) never create one. The new
-    // app creates the record on sign-in, and from then on the status decides.
+    // A shop with no record is refused: every shop opened the new app (which creates the
+    // record) before the switch-over ended in December 2026.
     function shopActive() {
       let tenant = /databases/$(database)/documents/tenants/$(request.auth.uid);
-      return exists(tenant)
-          ? get(tenant).data.status == 'active'
-          : request.time < timestamp.date(2027, 2, 1);
+      return exists(tenant) && get(tenant).data.status == 'active';
     }
 
     // The record being read, updated or deleted already belongs to this shop
@@ -68,15 +65,11 @@ service cloud.firestore {
       allow get: if signedIn() && (request.auth.uid == tenantId || isSuperAdmin());
       allow list: if isSuperAdmin();
 
-      // A shop registers itself as waiting for approval. Until the end of January 2027,
-      // shops that were in use before approval was needed may record themselves as active.
+      // A shop registers itself as waiting for approval; only Steady Core can make it active
       allow create: if isSuperAdmin()
                     || (signedIn() && request.auth.uid == tenantId
                         && request.resource.data.email == request.auth.token.email
-                        && (request.resource.data.status == 'pending'
-                            || (request.resource.data.status == 'active'
-                                && request.resource.data.legacy == true
-                                && request.time < timestamp.date(2027, 2, 1))));
+                        && request.resource.data.status == 'pending');
 
       // Only Steady Core changes a shop's status, plan and payment details.
       // The shop itself may only note when it last opened the app.

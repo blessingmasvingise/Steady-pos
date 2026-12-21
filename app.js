@@ -133,9 +133,6 @@ firebase.auth().onAuthStateChanged(async (user) => {
 // The Firestore rules refuse all shop data unless the status is active; this only
 // shows the shop a clear screen instead of permission errors.
 
-// Accounts created before this date were in use before approval was needed: they are
-// recorded as active the first time they sign in, so existing shops are not locked out.
-const SHOPS_REGISTERED_BEFORE_APPROVAL = new Date('2026-12-19T00:00:00Z');
 
 let pendingRegistration = null; // business details from the register form, while the account is created
 let accessCheck = null;         // { uid, promise }: the check runs once per sign-in
@@ -186,13 +183,13 @@ async function runShopAccessCheck(user) {
     if (!navigator.onLine) return true;
 
     const createdOn = new Date(user.metadata.creationTime);
-    const existingShop = !pendingRegistration && createdOn < SHOPS_REGISTERED_BEFORE_APPROVAL;
+    // Every new shop waits for Steady Core to approve it (the switch-over for older shops has ended)
     tenant = {
       businessName: pendingRegistration ? pendingRegistration.businessName : (user.email || 'Unnamed shop'),
       email: user.email || '',
       whatsapp: pendingRegistration ? pendingRegistration.whatsapp : '',
-      status: existingShop ? 'active' : 'pending',
-      legacy: existingShop,
+      status: 'pending',
+      legacy: false,
       plan: '',
       paidUntil: null,
       notes: '',
