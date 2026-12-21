@@ -29,7 +29,7 @@ const STEADY_SUPPORT_WHATSAPP = "263776001822";
 
 // The WhatsApp reports assistant's own number (digits with the country code). Until it is
 // set, Admin Settings → WhatsApp says the assistant isn't switched on yet.
-const STEADY_ASSISTANT_WHATSAPP = "";
+const STEADY_ASSISTANT_WHATSAPP = "263720202836";
 
 // Turns a phone number as typed (e.g. "077 123 4567" or "+263 77...") into a wa.me link.
 // A number starting with 0 is taken to be Zimbabwean.
