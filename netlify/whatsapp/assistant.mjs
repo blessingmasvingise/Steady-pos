@@ -26,8 +26,18 @@ export const MENU_ROWS = [
   { id: 'unlink', title: 'Disconnect this phone', description: "Stop getting this shop's reports on this phone" }
 ];
 
-// Typing the number of a menu row works too
-const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'help' };
+// Typing the number of a menu row works too (the plain-text menu numbers them in this order)
+const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'help', '7': 'unlink' };
+
+// Some services pass on a tapped row or button as its title, not its id
+function choiceFromText(text) {
+  const t = text.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (SHORTCUTS[t]) return SHORTCUTS[t];
+  if (t === 'disconnect' || t === 'yes, disconnect') return 'unlink_yes';
+  if (t === 'no, keep it') return 'menu';
+  const row = MENU_ROWS.find(r => r.title.toLowerCase() === t);
+  return row ? row.id : '';
+}
 
 // ---------- Entry point ----------
 // message: { from: '263771234567', text: 'hi' } or { from, choice: 'sales_today' } (a menu tap)
@@ -54,7 +64,7 @@ export async function handleMessage(message, deps) {
   }
 
   const shop = { id: link.tenantId, name: tenant.businessName || 'your shop', symbol: await currencySymbol(deps.db, link.tenantId) };
-  const choice = message.choice || SHORTCUTS[text] || '';
+  const choice = message.choice || choiceFromText(text);
 
   switch (choice) {
     case 'sales_today': return deps.send.text(from, await salesTodayReport(shop, deps));
@@ -246,7 +256,7 @@ function helpText(shop) {
     `ℹ️ *How this works — ${shop.name}*`,
     '',
     'Send any message to get the menu, then tap *Reports* and pick one. You can also type a number:',
-    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys',
+    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys · 7 Disconnect',
     '',
     'The figures come straight from Steady Core POS, the same as the dashboard. Sales made offline appear once the till uploads them.',
     '',
