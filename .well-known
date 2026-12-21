@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "digital.intracore.tinathomnistore.twa",
+        "sha256_cert_fingerprints": ["2A:61:AC:44:5D:40:CD:2E:70:FA:1F:05:0B:53:30:BD:86:53:34:83:59:90:16:88:95:B3:FD:43:34:4B:AE:88"]
+      }
+    }]

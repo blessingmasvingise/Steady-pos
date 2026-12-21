@@ -1,0 +1,1821 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <base target="_top">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#041229">
+    <meta name="apple-mobile-web-app-title" content="Steady Core POS">
+    <meta name="application-name" content="Steady Core POS">
+    <title>Steady Core POS — Steady Core PBC</title>
+
+    <link rel="manifest" href="manifest.json">
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <style>
+      :root {
+        --sc-navy: #041229;
+        --sc-navy-mid: #09224d;
+        --sc-cyan: #0088ff;
+        --sc-cyan-bright: #38bdf8;
+        --sc-silver: #d9e2ec;
+      }
+
+      /* 1. Turns all tables into scrollable boxes */
+      .table-scroll-container {
+        max-height: 60vh;
+        overflow-y: auto;
+        overflow-x: auto;
+        border-radius: 0 0 8px 8px;
+        border: 1px solid #e2e8f0;
+        background: white;
+      }
+      /* 2. Locks the headers to the top while scrolling */
+      .audit-table th {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        box-shadow: 0 2px 5px rgba(0,0,0,0.15);
+      }
+      /* 3. Custom sleek scrollbars */
+      .table-scroll-container::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+      }
+      .table-scroll-container::-webkit-scrollbar-thumb {
+        background-color: #cbd5e1;
+        border-radius: 4px;
+      }
+      .table-scroll-container::-webkit-scrollbar-track {
+        background-color: #f8fafc;
+      }
+
+      /* =========================================
+         SETTINGS TABBED LAYOUT
+         ========================================= */
+      .settings-layout {
+        display: flex;
+        gap: 30px;
+        align-items: flex-start;
+      }
+      .settings-nav {
+        flex: 0 0 250px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        background: white;
+        padding: 15px;
+        border-radius: 16px;
+        box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+      }
+      .settings-tab {
+        padding: 14px 20px;
+        border-radius: 10px;
+        cursor: pointer;
+        font-weight: 600;
+        color: var(--text-muted);
+        transition: all 0.2s ease;
+        border: none;
+        background: transparent;
+        text-align: left;
+        font-size: 0.95rem;
+        border-left: 4px solid transparent;
+        outline: none;
+      }
+      .settings-tab:hover {
+        background: #f8fafc;
+        color: var(--text-main);
+        transform: translateX(5px);
+      }
+      .settings-tab.active {
+        background: rgba(0, 136, 255, 0.1);
+        color: var(--sc-cyan);
+        border-left-color: var(--sc-cyan);
+        transform: translateX(5px);
+      }
+      .settings-content-area {
+        flex: 1;
+        overflow: hidden;
+      }
+
+      .settings-panel {
+        display: none;
+        animation: slideInFade 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+      .settings-panel.active {
+        display: block;
+      }
+
+      @keyframes slideInFade {
+        from { opacity: 0; transform: translateX(40px); }
+        to { opacity: 1; transform: translateX(0); }
+      }
+
+      /* MOBILE APP INTERFACE */
+      @media (max-width: 768px) {
+        body {
+          flex-direction: column !important;
+          background: #f1f5f9 !important;
+        }
+
+        .sidebar {
+          position: fixed !important;
+          top: 0;
+          left: 0;
+          right: 0;
+          width: 100% !important;
+          height: 65px !important;
+          background: var(--sc-navy) !important;
+          display: flex !important;
+          flex-direction: row !important;
+          align-items: center !important;
+          padding: 0 15px !important;
+          overflow-x: auto !important;
+          -webkit-overflow-scrolling: touch !important;
+          scrollbar-width: none !important;
+          z-index: 9999;
+          box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+          border: none !important;
+        }
+        .sidebar::-webkit-scrollbar { display: none !important; }
+        .sidebar h2 { display: none !important; }
+
+        #sidebar-branch-container {
+          margin: 0 10px 0 0 !important;
+          padding: 0 !important;
+          background: transparent !important;
+        }
+        #sidebar-branch-container label { display: none !important; }
+        #activeBranch {
+          background: white !important;
+          color: var(--sc-navy) !important;
+          font-weight: 800 !important;
+          border-radius: 20px !important;
+          padding: 8px 15px !important;
+          border: none !important;
+          box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+          font-size: 0.9rem !important;
+        }
+
+        .nav-item {
+          margin: 0 8px 0 0 !important;
+          padding: 8px 16px !important;
+          border-radius: 20px !important;
+          background: rgba(255,255,255,0.1) !important;
+          color: white !important;
+          font-size: 0.85rem !important;
+          border: 1px solid rgba(255,255,255,0.2) !important;
+          white-space: nowrap !important;
+        }
+        .nav-item.active {
+          background: var(--sc-cyan) !important;
+          color: white !important;
+          border-color: var(--sc-cyan-bright) !important;
+          font-weight: bold !important;
+          box-shadow: 0 0 10px rgba(0,136,255,0.5);
+        }
+
+        .sidebar > div:last-child {
+          margin: 0 0 0 auto !important;
+          padding: 0 !important;
+        }
+        .sidebar button {
+          padding: 8px 12px !important;
+          border-radius: 20px !important;
+          background: #ef4444 !important;
+          color: white !important;
+          border: none !important;
+          white-space: nowrap;
+        }
+
+        .main-content {
+          margin-left: 0 !important;
+          margin-top: 65px !important;
+          padding: 15px !important;
+          width: 100% !important;
+        }
+
+        .card, .futuristic-card {
+          border-radius: 16px !important;
+          padding: 20px !important;
+          box-shadow: 0 4px 12px rgba(0,0,0,0.06) !important;
+          margin-bottom: 15px !important;
+          border: none !important;
+          background: white !important;
+        }
+        .dashboard-grid, .card-container {
+          display: flex !important;
+          flex-direction: column !important;
+          gap: 10px !important;
+        }
+
+        #posSearchInput {
+          font-size: 16px !important;
+          padding: 15px !important;
+          border-radius: 12px !important;
+        }
+        .cart-sidebar {
+          width: 100% !important;
+          border-radius: 16px !important;
+          box-shadow: 0 -4px 20px rgba(0,0,0,0.08) !important;
+          padding: 20px !important;
+          background: white !important;
+          border: 2px solid var(--sc-cyan) !important;
+          margin-top: 10px;
+        }
+
+        input, select, button { font-size: 16px !important; }
+
+        .audit-table th, .audit-table td { white-space: nowrap; }
+        .login-content-wrapper {
+          flex-direction: column !important;
+          padding: 20px !important;
+        }
+        .login-marketing h1 { font-size: 2.5rem !important; }
+
+        .settings-layout { flex-direction: column !important; }
+        .settings-nav {
+          width: 100% !important;
+          flex-direction: row !important;
+          overflow-x: auto !important;
+          padding: 10px !important;
+          white-space: nowrap;
+        }
+        .settings-tab {
+          border-left: none !important;
+          border-bottom: 3px solid transparent !important;
+          margin-right: 5px;
+        }
+        .settings-tab.active {
+          border-left-color: transparent !important;
+          border-bottom-color: var(--sc-cyan) !important;
+          transform: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+
+    <div id="login-overlay">
+      <div class="slider-bg" style="background-image: url('https://images.unsplash.com/photo-1556742049-0cfed4f6a45d?q=80&w=1920&auto=format&fit=crop');"></div>
+      <div class="slider-bg" style="background-image: url('https://images.unsplash.com/photo-1586528116311-ad8ed7c663e0?q=80&w=1920&auto=format&fit=crop');"></div>
+      <div class="slider-bg" style="background-image: url('https://images.unsplash.com/photo-1534452203293-494d7ddbf7e0?q=80&w=1920&auto=format&fit=crop');"></div>
+      <div class="slider-bg" style="background-image: url('https://images.unsplash.com/photo-1451187580459-43490279c0fa?q=80&w=1920&auto=format&fit=crop');"></div>
+      <div class="showcase-overlay"></div>
+
+      <div class="login-content-wrapper">
+        <div class="login-marketing">
+          <div style="display: inline-block; padding: 6px 12px; background: rgba(0, 136, 255, 0.2); border: 1px solid var(--sc-cyan-bright); border-radius: 50px; color: var(--sc-cyan-bright); font-weight: bold; font-size: 0.8rem; margin-bottom: 15px; letter-spacing: 1px; backdrop-filter: blur(5px);">
+            STEADY CORE POS • SYSTEM ONLINE
+          </div>
+          <h1 style="font-size: 4rem; font-weight: 800; margin-bottom: 10px; line-height: 1.1; color: white; text-shadow: 0 5px 15px rgba(0,0,0,0.5);">
+            Strong Foundation<br><span style="background: -webkit-linear-gradient(45deg, #0088ff, #38bdf8); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;">Smart Solutions.</span>
+          </h1>
+          <p style="font-size: 1.2rem; color: #cbd5e1; margin-bottom: 40px; max-width: 500px; line-height: 1.6; text-shadow: 0 2px 10px rgba(0,0,0,0.8);">
+            Steady Core POS management engine for greater futures — intelligent stock control, offline resilience, shift accountability, and multi-currency ledgers.
+          </p>
+          <div style="border-left: 3px solid var(--sc-cyan-bright); padding-left: 20px; color: white;">
+            <p style="font-size: 0.85rem; font-weight: bold; text-transform: uppercase; letter-spacing: 2px; color: #94a3b8;">Strong Foundation • Smart Solutions • Greater Futures</p>
+            <h3 style="font-size: 1.4rem; margin: 5px 0; font-weight: 700;">Steady Core PBC</h3>
+            <div style="display: flex; gap: 20px; font-size: 0.95rem; color: #cbd5e1; margin-top: 10px; font-weight: 500;">
+              <span>🛡️ Steady Core POS</span>
+              <span>📍 Multi-Branch Retail &amp; Till</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="login-card-wrapper">
+          <div class="card dark-glass-card">
+            <h2 style="margin-bottom: 10px; color: white; font-size: 1.8rem; text-transform: none; display: flex; align-items: center; justify-content: center; gap: 10px;">
+              <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="filter: drop-shadow(0 0 8px rgba(0,136,255,0.8));">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+              Steady Core PBC
+            </h2>
+            <p style="margin-bottom: 35px; color: #94a3b8; font-size: 0.95rem; font-weight: 500; letter-spacing: 1px; text-transform: uppercase;">Steady Core POS Access</p>
+
+            <!-- ==========================================
+            1. REGISTRATION VIEW
+                 ========================================== -->
+            <div id="email-register-view" style="display: block; text-align: center; background: #1e293b; padding: 40px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+              <h2 style="color: white; font-size: 1.8rem; margin-bottom: 5px;">Steady Core POS</h2>
+              <p style="color: #94a3b8; font-size: 0.85rem; letter-spacing: 1px; margin-bottom: 30px; text-transform: uppercase;">SAAS Self-Provisioning</p>
+
+              <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">BUSINESS NAME</div>
+              <input type="text" id="regBusinessName" placeholder="e.g., Steady Core Branch 1" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+
+              <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">WHATSAPP NUMBER</div>
+              <input type="tel" id="regPhone" placeholder="+263 77 123 4567" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+
+              <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">ADMIN EMAIL</div>
+              <input type="email" id="regEmail" placeholder="admin@steadycore.co.zw" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+
+              <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">PASSWORD</div>
+              <input type="password" id="regPassword" placeholder="••••••••" style="width: 100%; padding: 14px; margin-bottom: 30px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+
+              <button class="btn-primary" onclick="registerBusiness()" style="width: 100%; padding: 16px; background-color: white; color: #0f172a; border: none; font-size: 1.1rem; font-weight: bold; border-radius: 6px; cursor: pointer; transition: background 0.2s;">
+                Register Business
+              </button>
+
+              <div style="margin-top: 20px; font-size: 0.9rem; color: #94a3b8;">
+                Existing operator? <span onclick="toggleLoginView('email')" style="color: var(--sc-cyan-bright); cursor: pointer; font-weight: bold;">Return to Login</span>
+              </div>
+            </div>
+
+            <!-- ==========================================
+            2. ADMIN LOGIN VIEW
+                 ========================================== -->
+            <div id="email-auth-view" style="display: none; text-align: center;">
+              <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">ADMIN EMAIL</div>
+              <input type="email" id="loginEmail" placeholder="admin@steadycore.co.zw" class="dark-glass-input" style="margin-bottom: 15px;">
+
+              <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">PASSWORD</div>
+              <input type="password" id="authPassword" placeholder="••••••••" class="dark-glass-input" style="margin-bottom: 25px;">
+
+              <button class="btn-primary" onclick="loginWithEmail()" style="width: 100%; padding: 16px; font-size: 1.1rem; border-radius: 8px; background-color: var(--sc-cyan); border: none; box-shadow: 0 0 15px rgba(0, 136, 255, 0.4); text-transform: uppercase; letter-spacing: 1px;">
+                Sign In
+              </button>
+
+              <div style="margin: 15px 0; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">-- OR --</div>
+
+              <button onclick="toggleLoginView('pin')" style="width: 100%; padding: 14px; font-size: 1rem; border-radius: 8px; background: transparent; border: 2px solid var(--sc-cyan-bright); color: var(--sc-cyan-bright); text-transform: uppercase; font-weight: bold; cursor: pointer; transition: all 0.3s;">
+                Use PIN (Offline Mode)
+              </button>
+
+              <button onclick="toggleLoginView('register')" style="width: 100%; padding: 14px; margin-top: 5px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">
+                Need an account? Register Here
+              </button>
+            </div>
+
+            <!-- ==========================================
+            3. STAFF PIN VIEW
+                 ========================================== -->
+            <div id="pin-auth-view" style="display: none;">
+              <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">SELECT PROFILE</div>
+              <select id="loginUserSelect" class="dark-glass-input">
+                <option value="" style="background: #1f2937;">Loading profiles...</option>
+              </select>
+
+              <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold; margin-top: 15px;">AUTHORIZATION KEY</div>
+              <input type="password" id="loginPassword" placeholder="Enter Password or PIN" class="dark-glass-input" style="margin-bottom: 30px;">
+
+              <button class="btn-primary" id="loginBtn" onclick="processLogin()" style="width: 100%; padding: 16px; font-size: 1.1rem; border-radius: 8px; background-color: var(--sc-cyan); box-shadow: 0 0 20px rgba(0, 136, 255, 0.4); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 15px;">
+                Initialize Session
+              </button>
+
+              <button id="btnBackToEmail" onclick="toggleLoginView('email')" style="width: 100%; padding: 10px; font-size: 0.9rem; border-radius: 8px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">
+                Back to Admin Login
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shown instead of the app when the shop is waiting for approval or suspended (see showAccountStatus in app.js) -->
+    <div id="account-status-overlay" style="display: none; position: fixed; inset: 0; z-index: 100001; background: #041229; align-items: center; justify-content: center; padding: 20px; overflow-y: auto;">
+      <div style="max-width: 460px; width: 100%; background: #1e293b; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 36px 30px; text-align: center; color: white; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+        <div id="accountStatusIcon" style="font-size: 2.6rem; margin-bottom: 12px;"></div>
+        <h2 id="accountStatusTitle" style="font-size: 1.5rem; margin-bottom: 12px;"></h2>
+        <p id="accountStatusText" style="color: #cbd5e1; line-height: 1.6; margin-bottom: 12px;"></p>
+        <p id="accountStatusDetail" style="color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; overflow-wrap: anywhere;"></p>
+        <a id="accountStatusWhatsApp" href="#" target="_blank" rel="noopener" style="display: block; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: #16a34a; color: white; font-weight: bold; text-decoration: none;">💬 Contact Steady Core on WhatsApp</a>
+        <button id="accountStatusVerify" onclick="sendVerificationLink(this)" style="width: 100%; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: var(--sc-cyan); color: white; border: none; font-weight: bold; cursor: pointer;">Send confirmation link</button>
+        <button id="accountStatusRetry" onclick="recheckShopAccess()" style="width: 100%; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: transparent; border: 2px solid var(--sc-cyan-bright); color: var(--sc-cyan-bright); font-weight: bold; cursor: pointer;">Check again</button>
+        <button onclick="signOutShopAccount()" style="width: 100%; padding: 10px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">Sign out</button>
+      </div>
+    </div>
+
+    <nav class="sidebar" style="display: flex; flex-direction: column;">
+      <h2 style="display: flex; align-items: center; gap: 8px;">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+        Steady Core POS
+      </h2>
+
+      <div id="sidebar-branch-container" style="margin-bottom: 20px; padding: 10px; background: rgba(0,0,0,0.2); border-radius: 8px;">
+        <label for="activeBranch" style="font-size: 0.8rem; text-transform: uppercase; color: rgba(255,255,255,0.7); display: block; margin-bottom: 5px;">📍 Active Branch</label>
+        <select id="activeBranch" onchange="onBranchSelected()" style="width: 100%; padding: 8px; border-radius: 5px; background: white; color: var(--text-main); border: none; outline: none; font-weight: bold;">
+          <option value="HQ">Loading...</option>
+        </select>
+      </div>
+
+      <div class="nav-item active" id="nav-dashboard" onclick="switchView('dashboard')">Dashboard</div>
+      <div class="nav-item" id="nav-pos" onclick="switchView('pos')">🛒 Point of Sale</div>
+      <div class="nav-item" id="nav-inventory" onclick="switchView('inventory')">Current Inventory</div>
+      <div class="nav-item" id="nav-history" onclick="switchView('history')">Transaction History</div>
+      <div class="nav-item" id="nav-insights" onclick="switchView('insights')">AI Insights</div>
+      <div class="nav-item" id="nav-finance" onclick="switchView('finance')">Finance &amp; Till</div>
+      <div class="nav-item" id="nav-transfers" onclick="switchView('transfers')">Interbranch Transfers</div>
+      <div class="nav-item" id="nav-laybys" onclick="switchView('laybys')">📦 Laybys</div>
+      <div class="nav-item" id="nav-debtors" onclick="switchView('debtors')">🤝 Debtors</div>
+      <div class="nav-item" id="nav-creditors" onclick="switchView('creditors')">🏭 Creditors</div>
+      <div class="nav-item" id="nav-settings" onclick="switchView('settings')">⚙️ Admin Settings</div>
+      <!-- Only shown to the Steady Core super admin emails, signed in with email (see refreshSuperAdminNav in app.js) -->
+      <div class="nav-item" id="nav-superadmin" onclick="switchView('superadmin')" style="display: none; border: 1px solid var(--sc-cyan-bright);">🛡️ Super Admin</div>
+
+      <div style="margin-top: auto; padding-top: 20px;">
+        <button onclick="systemLogout()" style="width: 100%; padding: 12px; background: rgba(239, 68, 68, 0.1); color: #ef4444; border: 1px solid #ef4444; border-radius: 6px; cursor: pointer; font-weight: bold; transition: all 0.2s;">
+          🚪 Log Out
+        </button>
+      </div>
+    </nav>
+
+    <main class="main-content">
+
+      <div id="view-dashboard">
+        <div class="header" style="margin-bottom: 20px;">
+          <div>
+            <h1 style="font-size: 1.8rem; font-weight: 800; background: -webkit-linear-gradient(45deg, var(--sc-navy), var(--sc-cyan)); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;">Steady Core POS Command Center</h1>
+            <p style="color: gray; font-size: 0.9rem; margin-top: 5px;">Steady Core PBC — Strong Foundation • Smart Solutions • Greater Futures</p>
+          </div>
+          <div class="inv-header-actions">
+            <button class="btn-primary" onclick="switchView('pos')" style="background-color: var(--sc-cyan); box-shadow: 0 4px 15px rgba(0, 136, 255, 0.3);">Launch POS</button>
+          </div>
+        </div>
+        <p id="dashError" class="load-error" role="alert" style="display: none;"></p>
+
+        <div class="dashboard-grid">
+          <div class="card futuristic-card" style="grid-column: span 2;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
+              <h3 style="color: var(--sc-navy); font-weight: 700; margin: 0;">7-Day Revenue Trend</h3>
+              <span style="font-size: 0.8rem; background: #e0f2fe; color: #0284c7; padding: 4px 8px; border-radius: 4px; font-weight: bold;">Live Sync 🟢</span>
+            </div>
+            <div style="height: 200px; width: 100%; position: relative;">
+              <canvas id="salesTrendChart"></canvas>
+            </div>
+          </div>
+
+          <div class="card futuristic-card pnl-card" style="display: flex; flex-direction: column; justify-content: space-between;">
+            <div>
+              <h3 style="color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase;">Today's Net Profit</h3>
+              <h2 style="font-size: 2.5rem; margin: 10px 0; color: var(--text-main);"><span class="currency-symbol"></span><span id="dash-today-profit">0.00</span></h2>
+
+              <div style="display: flex; justify-content: space-between; margin-top: 15px; font-size: 0.9rem;">
+                <span style="color: gray;">Revenue:</span>
+                <span style="color: var(--sc-cyan); font-weight: bold;"><span class="currency-symbol"></span><span id="dash-today-rev">0.00</span></span>
+              </div>
+              <div style="display: flex; justify-content: space-between; margin-top: 8px; font-size: 0.9rem;">
+                <span style="color: gray;">COGS:</span>
+                <span style="color: #f59e0b; font-weight: bold;"><span class="currency-symbol"></span><span id="dash-today-cogs">0.00</span></span>
+              </div>
+            </div>
+            <button onclick="switchView('pnl')" style="width: 100%; padding: 10px; margin-top: 20px; background: transparent; border: 1px solid var(--sc-cyan); color: var(--sc-cyan); border-radius: 6px; cursor: pointer; font-weight: bold; transition: all 0.2s;">
+              View Full P&amp;L Report ➔
+            </button>
+          </div>
+        </div>
+
+        <section class="card futuristic-card quick-add" aria-labelledby="qaTitle">
+          <h3 id="qaTitle">⚡ QUICK ADD INVENTORY (HYBRID STORE)</h3>
+          <p>Scan the barcode first: a product already sold in another branch fills in by itself.</p>
+          <div class="qa-scan-row">
+            <input type="text" id="qaBarcode" class="qa-blue" aria-label="Barcode" placeholder="Barcode (scan or type)" autocomplete="off" onkeydown="if (event.key === 'Enter') lookUpQuickBarcode()" onchange="lookUpQuickBarcode()">
+            <button type="button" onclick="openScanner()">📷 Scan</button>
+            <button type="button" onclick="document.getElementById('qaPhotoInput').click()">📸 Photo</button>
+            <input type="file" id="qaPhotoInput" accept="image/*" hidden onchange="photoChosen('qa', this)">
+          </div>
+          <p id="qaNote" class="qa-note" role="status"></p>
+          <div class="qa-fields">
+            <input type="text" id="qaName" class="qa-name" aria-label="Product name" placeholder="e.g., Beef Mince or 2L Coke">
+            <input type="text" id="qaFamily" class="qa-cyan" aria-label="Family" placeholder="Family (e.g. Groceries)" list="categoryList">
+            <select id="qaUnit" class="qa-purple" aria-label="Unit"><option value="">Unit (Pcs/Box/Kg)</option><option value="Pcs">Pcs</option><option value="Box">Box</option><option value="Pack">Pack</option><option value="Bottle">Bottle</option><option value="Dozen">Dozen</option><option value="Kg">Kg</option><option value="Litre">Litre</option><option value="Metre">Metre</option></select>
+            <input type="number" id="qaCost" class="qa-orange" aria-label="Cost price" placeholder="Cost Price" min="0" step="0.01">
+            <input type="number" id="qaPrice" class="qa-green" aria-label="Selling price" placeholder="Selling Price" min="0" step="0.01">
+            <input type="number" id="qaStock" class="qa-dark" aria-label="Stock quantity" placeholder="Stock Qty" min="0" step="any">
+          </div>
+          <div class="qa-save-row">
+            <div id="qaPhotoBox" class="photo-box" style="display: none;"><img id="qaPhotoImg" alt="Product photo"><button type="button" onclick="setPhoto('qa', '')">Remove photo</button></div>
+            <label id="qaBranchGroup">Branch <select id="qaBranch" onchange="lookUpQuickBarcode()"></select></label>
+            <label>Stock paid from <select id="qaPaidFrom"><option value="Bank">Bank / Other</option><option value="Till">Cash from the till</option></select></label>
+            <button type="button" class="btn-primary" id="qaSaveBtn" onclick="saveQuickAdd()">Add to Inventory</button>
+          </div>
+        </section>
+      </div>
+
+      <div id="scanModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="scanTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="scanTitle">Scan a barcode</h2>
+          <p id="scanMessage" role="status"></p>
+          <div id="scanArea"></div>
+          <div class="sale-modal-actions"><button type="button" class="pos-back-btn" onclick="closeScanner()">Cancel</button></div>
+        </div>
+      </div>
+
+      <div id="view-finance" style="display: none;">
+        <div class="header no-print">
+          <h1>Finance &amp; Till</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary inv-secondary" onclick="printFinance()">Print Entries</button>
+            <button type="button" class="btn-primary inv-secondary" onclick="openCloseShift()">Close Shift</button>
+            <button type="button" class="btn-primary" onclick="openFinanceModal()">+ Log Money In / Out</button>
+          </div>
+        </div>
+
+        <section class="till-panel no-print" aria-labelledby="tillTitle">
+          <h2 id="tillTitle">Cash in the till now</h2>
+          <p id="tillSince"></p>
+          <p id="tillError" class="load-error" role="alert" style="display: none;"></p>
+          <div class="inv-totals" id="tillTotals" style="display: none;">
+            <div><span>Opening cash</span><strong id="till-opening"></strong></div>
+            <div><span>Cash in</span><strong id="till-in"></strong></div>
+            <div><span>Cash out</span><strong id="till-out"></strong></div>
+            <div><span>Should be in till</span><strong id="till-closing"></strong></div>
+          </div>
+          <p id="tillOther"></p>
+        </section>
+
+        <h2 class="no-print">All money in and out</h2>
+        <p id="financeError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div class="inv-filters no-print">
+          <input type="text" id="financeSearch" aria-label="Search entries" placeholder="Search details, type, amount or user..." oninput="renderFinance()">
+          <div class="hist-ranges" id="financeRanges">
+            <button type="button" data-range="0,0" onclick="setFinanceRange(0, 0)">Today</button>
+            <button type="button" data-range="1,1" onclick="setFinanceRange(1, 1)">Yesterday</button>
+            <button type="button" data-range="6,0" onclick="setFinanceRange(6, 0)">Last 7 days</button>
+          </div>
+          <div class="hist-dates">
+            <label>From <input type="date" id="finStartDate" onchange="loadFinancialData()"></label>
+            <label>Until <input type="date" id="finEndDate" onchange="loadFinancialData()"></label>
+          </div>
+        </div>
+
+        <div class="inv-totals no-print" id="financeTotals" style="display: none;">
+          <div><span>Money in</span><strong id="fin-in"></strong><div id="fin-in-by" class="total-parts"></div></div>
+          <div><span>Money out</span><strong id="fin-out"></strong><div id="fin-out-by" class="total-parts"></div></div>
+        </div>
+
+        <div id="finance-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Money In and Out</h2>
+          <p class="print-only" id="finance-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead></thead>
+              <tbody id="financeLedgerBody"><tr><td class="inv-empty">Loading entries...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="financeModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="financeTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="financeTitle">Log money in or out</h2>
+          <div class="form-group">
+            <label for="finType">Type</label>
+            <select id="finType" onchange="financeTypeChanged()">
+              <option value="Expense">Expense (e.g. rent, electricity, cleaning)</option>
+              <option value="Inventory Purchase">Stock purchase</option>
+              <option value="Owner Withdrawal">Owner withdrawal</option>
+              <option value="Income">Other money in</option>
+              <option value="Till Deposit">Opening float (cash put in the till)</option>
+            </select>
+          </div>
+          <div class="form-group"><label for="finAmount">Amount (<span class="currency-symbol"></span>)</label><input type="number" id="finAmount" min="0" step="0.01"></div>
+          <div class="form-group" id="finPaidGroup"><label for="finPaidFrom" id="finPaidLabel">Paid from</label><select id="finPaidFrom"><option value="Till">Till (cash drawer)</option><option value="Bank">Bank / Other</option></select></div>
+          <div class="form-group"><label for="finDesc">What was it for?</label><input type="text" id="finDesc" maxlength="200" placeholder="e.g. Electricity token"></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeFinanceModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="btnSaveFinance" onclick="submitFinance()">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="voidEntryModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="voidEntryTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="voidEntryTitle">Void this entry?</h2>
+          <p id="voidEntryName"></p>
+          <p>It stays in the list marked as voided, but no longer counts in the till, the totals or the Profit &amp; Loss. A shift that was already closed stays as it was counted. This can't be undone.</p>
+          <p id="voidEntryStock">The stock itself does not change. If the quantity was wrong too, correct it in Inventory.</p>
+          <div class="form-group"><label for="voidEntryReason">Reason</label><input type="text" id="voidEntryReason" maxlength="200" placeholder="e.g. Entered twice"></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeVoidEntry()">Keep Entry</button>
+            <button type="button" class="btn-primary btn-danger" id="confirmVoidEntryBtn" onclick="confirmVoidEntry()">Void Entry</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="shiftModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="shiftTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="shiftTitle">Close shift</h2>
+          <p id="shiftSince"></p>
+          <p id="shiftError" class="load-error" role="alert" style="display: none;"></p>
+          <div id="shiftForm">
+            <div class="form-group"><label for="shiftCountUSD">Cash counted in the till (<span class="currency-symbol"></span>)</label><input type="number" id="shiftCountUSD" min="0" step="0.01"></div>
+            <div class="form-group"><label for="shiftBankUSD">Of that, how much are you taking out? (optional)</label><input type="number" id="shiftBankUSD" min="0" step="0.01" placeholder="0.00"><small>To the bank, safe or owner. The rest stays in the till for the next shift.</small></div>
+            <div id="shiftZiG" class="form-pair">
+              <div class="form-group"><label for="shiftCountZiG">ZiG cash counted</label><input type="number" id="shiftCountZiG" min="0" step="0.01"></div>
+              <div class="form-group"><label for="shiftBankZiG">ZiG taken out</label><input type="number" id="shiftBankZiG" min="0" step="0.01" placeholder="0.00"></div>
+            </div>
+            <p id="shiftWarning" class="shift-warning" role="alert"></p>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="closeShiftModal()">Cancel</button>
+              <button type="button" class="btn-primary" id="saveShiftBtn" onclick="saveShift()">Close Shift</button>
+            </div>
+          </div>
+          <div id="shiftResult" style="display: none;">
+            <p class="saved-note">The shift is closed and saved.</p>
+            <p id="shiftOffline" class="sale-modal-offline" style="display: none;">Saved on this device. It will upload by itself when the internet is back. Sales made on other devices may be missing from it.</p>
+            <div id="shiftLines"></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="closeShiftModal()">Done</button>
+              <button type="button" class="btn-primary" onclick="printShift(closedShift)">Print Report</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-transfers" style="display: none;">
+        <div class="header">
+          <h1>Interbranch Transfers</h1>
+          <button class="btn-primary" onclick="loadTransferLogs()" style="background-color: #8b5cf6;">Refresh Transfers</button>
+        </div>
+
+        <div class="card no-print" style="margin-bottom: 20px; display: flex; gap: 15px; align-items: flex-end; padding: 15px; background: #f8fafc; border-left: 5px solid #8b5cf6;">
+          <div style="flex: 1;">
+            <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Start Date</label>
+            <input type="date" id="transStartDate">
+          </div>
+          <div style="flex: 1;">
+            <label style="font-size: 0.8rem; font-weight: bold; color: gray;">End Date</label>
+            <input type="date" id="transEndDate">
+          </div>
+          <button class="btn-primary" onclick="loadTransferLogs()" style="background-color: #8b5cf6;">Filter Logs</button>
+        </div>
+
+        <div class="card" style="border-left-color: #8b5cf6; margin-bottom: 30px;">
+          <h3>Execute New Transfer</h3>
+          <br>
+          <div style="display: flex; gap: 20px; flex-wrap: wrap;">
+            <div class="form-group" style="flex: 1; min-width: 200px;">
+              <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Transfer Type</label>
+              <select id="transferType" onchange="toggleTransferUI()" style="width: 100%; padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+                <option value="Stock">Transfer Inventory Stock</option>
+                <option value="Cash">Transfer Cash</option>
+              </select>
+            </div>
+            <div class="form-group" style="flex: 1; min-width: 200px;">
+              <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Destination</label>
+              <select id="transferToBranch" style="width: 100%; padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+                <option value="">Select Destination Branch...</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="transferStockUI" style="display: block; padding-top: 10px; border-top: 1px dashed #eee;">
+            <div class="form-group">
+              <input type="text" id="transferItemSearch" placeholder="Search item in current branch..." onkeyup="searchTransferItem()" style="width: 100%; padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+            </div>
+            <ul id="transferItemResults" style="list-style: none; padding: 0; max-height: 100px; overflow-y: auto; margin-bottom: 10px; border: 1px solid #eee; display:none;"></ul>
+
+            <div class="form-group" style="display: flex; gap: 10px; align-items: center;">
+              <input type="text" id="transferSelectedSku" readonly placeholder="Selected SKU" style="flex: 2; background: #f8fafc; color: gray;">
+              <input type="number" id="transferQty" placeholder="Quantity to Send" style="flex: 1; border-color: #8b5cf6;">
+            </div>
+          </div>
+
+          <div id="transferCashUI" style="display: none; padding-top: 10px; border-top: 1px dashed #eee;">
+            <div class="form-group">
+              <input type="number" id="transferCashAmount" placeholder="Amount to transfer" style="border-color: #8b5cf6;">
+            </div>
+          </div>
+
+          <button class="btn-primary" id="btnSaveTransfer" onclick="submitTransfer()" style="width: 100%; background-color: #8b5cf6; margin-top: 15px;">Execute Transfer</button>
+        </div>
+
+        <div class="card" style="border-left-color: #8b5cf6;">
+          <h3>Stock &amp; Cash Transfer Log</h3>
+          <div class="table-scroll-container" style="margin-top: 15px;">
+            <table class="audit-table" style="width: 100%; border-collapse: collapse; text-align: left;">
+              <thead>
+                <tr style="background-color: #8b5cf6; color: white;">
+                  <th style="padding: 10px;">Date &amp; Time</th>
+                  <th style="padding: 10px;">Item Transferred</th>
+                  <th style="padding: 10px; text-align: center;">Qty/Amount</th>
+                  <th style="padding: 10px;">From Branch</th>
+                  <th style="padding: 10px;">To Branch</th>
+                  <th style="padding: 10px;">Processed By</th>
+                </tr>
+              </thead>
+              <tbody id="transferLedgerBody">
+                <tr><td colspan="6" style="padding: 15px; text-align: center;">Loading ledger...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           LAYBYS: goods put aside, paid off in parts, collected when paid in full
+           ========================================== -->
+      <div id="view-laybys" style="display: none;">
+        <div class="header no-print">
+          <h1>📦 Laybys</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary inv-secondary" onclick="printAccounts('layby')">Print List</button>
+            <button type="button" class="btn-primary" onclick="loadAccounts('layby')">Refresh</button>
+          </div>
+        </div>
+        <p class="no-print" style="color: var(--text-muted); margin: -10px 0 15px;">Goods stay in the shop until the layby is paid in full. To start a layby, choose <b>Layby (Deposit)</b> as the payment type at the till.</p>
+        <p id="laybyError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div class="inv-totals" id="laybyTotals">
+          <div><span>Still to be paid</span><strong id="layby-owed">–</strong></div>
+          <div><span>Open laybys</span><strong id="layby-count">–</strong></div>
+          <div><span>Paid, waiting to be collected</span><strong id="layby-ready">–</strong></div>
+          <div><span>Past their date</span><strong id="layby-overdue" class="money-out">–</strong></div>
+        </div>
+        <div class="inv-filters no-print">
+          <input type="text" id="laybySearch" aria-label="Search laybys" placeholder="Search name, phone, receipt or item..." oninput="renderAccounts('layby')">
+          <div class="hist-ranges" id="laybyFilters">
+            <button type="button" data-filter="open" aria-pressed="true" onclick="setAccountFilter('layby', 'open')">Open</button>
+            <button type="button" data-filter="ready" aria-pressed="false" onclick="setAccountFilter('layby', 'ready')">Ready to collect</button>
+            <button type="button" data-filter="overdue" aria-pressed="false" onclick="setAccountFilter('layby', 'overdue')">Past their date</button>
+            <button type="button" data-filter="closed" aria-pressed="false" onclick="setAccountFilter('layby', 'closed')">Collected / cancelled</button>
+          </div>
+        </div>
+        <div id="layby-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Laybys</h2>
+          <p class="print-only" id="layby-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th>Customer</th><th>Items</th><th class="inv-num">Price</th><th class="inv-num">Paid</th><th class="inv-num">Balance</th><th>Pay by</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="laybyTableBody"><tr><td class="inv-empty" colspan="8">Loading laybys...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           DEBTORS: credit sales, the customer takes the goods now and pays later
+           ========================================== -->
+      <div id="view-debtors" style="display: none;">
+        <div class="header no-print">
+          <h1>🤝 Debtors</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary inv-secondary" onclick="printAccounts('credit')">Print List</button>
+            <button type="button" class="btn-primary" onclick="loadAccounts('credit')">Refresh</button>
+          </div>
+        </div>
+        <p class="no-print" style="color: var(--text-muted); margin: -10px 0 15px;">Customers who took goods on credit. To make a credit sale, choose <b>Credit Sale (Account)</b> as the payment type at the till.</p>
+        <p id="creditError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div class="inv-totals" id="creditTotals">
+          <div><span>Owed to us</span><strong id="credit-owed">–</strong></div>
+          <div><span>Customers owing</span><strong id="credit-count">–</strong></div>
+          <div><span>Overdue</span><strong id="credit-overdue" class="money-out">–</strong></div>
+        </div>
+        <div class="inv-filters no-print">
+          <input type="text" id="creditSearch" aria-label="Search debtors" placeholder="Search name, phone, receipt or item..." oninput="renderAccounts('credit')">
+          <div class="hist-ranges" id="creditFilters">
+            <button type="button" data-filter="open" aria-pressed="true" onclick="setAccountFilter('credit', 'open')">Owing</button>
+            <button type="button" data-filter="overdue" aria-pressed="false" onclick="setAccountFilter('credit', 'overdue')">Overdue</button>
+            <button type="button" data-filter="closed" aria-pressed="false" onclick="setAccountFilter('credit', 'closed')">Paid off</button>
+          </div>
+        </div>
+        <div id="credit-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Debtors</h2>
+          <p class="print-only" id="credit-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th>Customer</th><th>Item &amp; package</th><th class="inv-num">Total due</th><th class="inv-num">Paid</th><th class="inv-num">Balance</th><th>Due</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="creditTableBody"><tr><td class="inv-empty" colspan="8">Loading debtors...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           CREDITORS: suppliers' bills the shop still has to pay
+           ========================================== -->
+      <div id="view-creditors" style="display: none;">
+        <div class="header no-print">
+          <h1>🏭 Creditors</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary inv-secondary" onclick="printCreditors()">Print List</button>
+            <button type="button" class="btn-primary" onclick="openBillModal()">+ Add Supplier Bill</button>
+          </div>
+        </div>
+        <p class="no-print" style="color: var(--text-muted); margin: -10px 0 15px;">Bills from suppliers that are not fully paid yet. Paying a bill here records the money going out in Finance.</p>
+        <p id="creditorError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div class="inv-totals">
+          <div><span>We owe</span><strong id="creditor-owed">–</strong><div id="creditor-by-supplier" class="total-parts"></div></div>
+          <div><span>Unpaid bills</span><strong id="creditor-count">–</strong></div>
+          <div><span>Overdue</span><strong id="creditor-overdue" class="money-out">–</strong></div>
+        </div>
+        <div class="inv-filters no-print">
+          <input type="text" id="creditorSearch" aria-label="Search bills" placeholder="Search supplier, invoice or description..." oninput="renderCreditors()">
+          <div class="hist-ranges" id="creditorFilters">
+            <button type="button" data-filter="open" aria-pressed="true" onclick="setCreditorFilter('open')">Unpaid</button>
+            <button type="button" data-filter="overdue" aria-pressed="false" onclick="setCreditorFilter('overdue')">Overdue</button>
+            <button type="button" data-filter="closed" aria-pressed="false" onclick="setCreditorFilter('closed')">Paid / cancelled</button>
+          </div>
+        </div>
+        <div id="creditor-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Creditors</h2>
+          <p class="print-only" id="creditor-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th>Supplier</th><th>Bill</th><th class="inv-num">Amount</th><th class="inv-num">Paid</th><th class="inv-num">Balance</th><th>Due</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="creditorTableBody"><tr><td class="inv-empty" colspan="8">Loading bills...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Take a payment from a layby or credit customer -->
+      <div id="paymentModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="paymentTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="paymentTitle">Take a payment</h2>
+          <p id="paymentModalCustomer" class="restock-summary"></p>
+          <div class="form-group">
+            <label for="payTenderType">Paid with</label>
+            <select id="payTenderType" onchange="updatePaymentPreview()">
+              <option value="Cash (USD)">💵 Base Currency Cash</option>
+              <option value="Cash (ZiG)">💵 Local Currency 1 (e.g. ZiG/Naira)</option>
+              <option value="Swipe">💳 Local Currency 2 (e.g. Swipe/Card)</option>
+              <option value="EcoCash">📱 Local Currency 3 (e.g. EcoCash/Mobile)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="payAmount" id="payAmountLabel">Amount</label>
+            <input type="number" id="payAmount" min="0" step="any" oninput="updatePaymentPreview()" style="font-size: 1.2rem; font-weight: bold;">
+            <small id="payPreview"></small>
+          </div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closePaymentModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="savePaymentBtn" onclick="submitAccountPayment()">Confirm Payment</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Payments made on one layby, credit account or supplier bill -->
+      <div id="accountHistoryModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="accountHistoryTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box" style="width: 560px;">
+          <h2 id="accountHistoryTitle">Payments</h2>
+          <p id="accountHistorySummary" class="restock-summary"></p>
+          <div class="table-scroll-container" style="max-height: 50vh;">
+            <table class="inv-table">
+              <thead><tr><th>Date</th><th>Paid with</th><th>Taken by</th><th class="inv-num">Amount</th></tr></thead>
+              <tbody id="accountHistoryBody"></tbody>
+            </table>
+          </div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('accountHistoryModal').style.display = 'none'">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Cancel a layby: stock goes back on the shelf, some or all of the money is refunded -->
+      <div id="cancelLaybyModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="cancelLaybyTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="cancelLaybyTitle">Cancel this layby?</h2>
+          <p id="cancelLaybySummary" class="restock-summary"></p>
+          <p>The items go back into stock and the sale is voided. Refund what the customer paid, less any cancellation fee you keep.</p>
+          <div class="form-pair">
+            <div class="form-group"><label for="cancelRefund">Refund to customer</label><input type="number" id="cancelRefund" min="0" step="any"></div>
+            <div class="form-group">
+              <label for="cancelRefundTender">Refunded from</label>
+              <select id="cancelRefundTender">
+                <option value="Cash (USD)">💵 Base Currency Cash</option>
+                <option value="Cash (ZiG)">💵 Local Currency 1 (ZiG)</option>
+                <option value="EcoCash">📱 EcoCash/Mobile</option>
+                <option value="Bank / Other">🏦 Bank / Other</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group"><label for="cancelReason">Reason</label><input type="text" id="cancelReason" maxlength="200" placeholder="e.g. Customer changed their mind"></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('cancelLaybyModal').style.display = 'none'">Keep layby</button>
+            <button type="button" class="btn-primary" id="cancelLaybyBtn" onclick="submitCancelLayby()" style="background: #b91c1c;">Cancel Layby</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Add or edit a supplier bill -->
+      <div id="billModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="billTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="billTitle">Add supplier bill</h2>
+          <input type="hidden" id="billId">
+          <div class="form-pair">
+            <div class="form-group"><label for="billSupplier">Supplier</label><input type="text" id="billSupplier" list="supplierNames" maxlength="100"></div>
+            <div class="form-group"><label for="billPhone">Supplier phone</label><input type="text" id="billPhone" maxlength="40"></div>
+          </div>
+          <datalist id="supplierNames"></datalist>
+          <div class="form-pair">
+            <div class="form-group"><label for="billRef">Invoice / reference</label><input type="text" id="billRef" maxlength="60"></div>
+            <div class="form-group">
+              <label for="billCategory">What it is for</label>
+              <select id="billCategory">
+                <option value="Stock">Stock for resale</option>
+                <option value="Expense">Running cost (rent, transport...)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group"><label for="billDescription">Description</label><input type="text" id="billDescription" maxlength="200" placeholder="e.g. 20 bags of cement"></div>
+          <div class="form-pair">
+            <div class="form-group"><label for="billAmount">Amount owed</label><input type="number" id="billAmount" min="0" step="any"></div>
+            <div class="form-group"><label for="billDueDate">Pay by</label><input type="date" id="billDueDate"></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="billDate">Bill date</label><input type="date" id="billDate"></div>
+            <div class="form-group"><label for="billBranch">Branch</label><select id="billBranch"></select></div>
+          </div>
+          <small>Stock bills don't count as an expense in Profit &amp; Loss (the stock's cost is counted when it sells). Running costs count when you pay them.</small>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('billModal').style.display = 'none'">Cancel</button>
+            <button type="button" class="btn-primary" id="saveBillBtn" onclick="saveBill()">Save Bill</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pay a supplier bill -->
+      <div id="payBillModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="payBillTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="payBillTitle">Pay supplier</h2>
+          <p id="payBillSummary" class="restock-summary"></p>
+          <div class="form-pair">
+            <div class="form-group">
+              <label for="payBillTender">Paid from</label>
+              <select id="payBillTender" onchange="updateBillPaymentPreview()">
+                <option value="Bank / Other">🏦 Bank / Other</option>
+                <option value="Cash (USD)">💵 Till cash (base currency)</option>
+                <option value="Cash (ZiG)">💵 Till cash (ZiG)</option>
+                <option value="EcoCash">📱 EcoCash/Mobile</option>
+              </select>
+            </div>
+            <div class="form-group"><label for="payBillBranch">Branch</label><select id="payBillBranch"></select></div>
+          </div>
+          <div class="form-group">
+            <label for="payBillAmount" id="payBillAmountLabel">Amount</label>
+            <input type="number" id="payBillAmount" min="0" step="any" oninput="updateBillPaymentPreview()" style="font-size: 1.2rem; font-weight: bold;">
+            <small id="payBillPreview"></small>
+          </div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('payBillModal').style.display = 'none'">Cancel</button>
+            <button type="button" class="btn-primary" id="payBillBtn" onclick="submitBillPayment()">Record Payment</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-pnl" style="display: none;">
+        <div class="header">
+          <h1>Profit &amp; Loss Statement</h1>
+          <button class="btn-primary" onclick="loadPnLData()">Refresh P&amp;L</button>
+        </div>
+        <p id="pnlError" class="load-error" role="alert" style="display: none;"></p>
+
+        <div class="card no-print" style="margin-bottom: 20px; display: flex; gap: 15px; align-items: flex-end; padding: 15px; background: #f8fafc;">
+          <div style="flex: 1;">
+            <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Start Date</label>
+            <input type="date" id="pnlStartDate">
+          </div>
+          <div style="flex: 1;">
+            <label style="font-size: 0.8rem; font-weight: bold; color: gray;">End Date</label>
+            <input type="date" id="pnlEndDate">
+          </div>
+          <button class="btn-primary" onclick="loadPnLData()" style="background-color: var(--sc-navy);">Generate Report</button>
+        </div>
+
+        <div class="card futuristic-card" style="padding: 0; overflow: hidden; border-top: 5px solid var(--sc-cyan) !important;">
+          <div style="background: #f8fafc; padding: 15px 20px; border-bottom: 1px solid #e2e8f0;">
+            <h3 style="margin: 0; color: var(--text-main); font-size: 1.1rem;">Income Statement</h3>
+            <p style="margin: 0; font-size: 0.85rem; color: gray;">Standard accounting format</p>
+          </div>
+
+          <table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 1.1rem;">
+            <tbody>
+              <tr style="border-bottom: 1px solid #e2e8f0;">
+                <td style="padding: 20px; font-weight: 600; color: var(--text-main);">Gross Sales Revenue</td>
+                <td style="padding: 20px; text-align: right; font-weight: bold; color: var(--sc-cyan);"><span class="currency-symbol"></span><span id="pnl-revenue">0.00</span></td>
+              </tr>
+
+              <tr style="border-bottom: 2px solid #cbd5e1;">
+                <td style="padding: 20px; color: var(--text-muted); padding-left: 40px;">Less: Cost of Goods Sold (COGS)</td>
+                <td style="padding: 20px; text-align: right; color: #f59e0b;">-<span class="currency-symbol"></span><span id="pnl-cogs">0.00</span></td>
+              </tr>
+
+              <tr style="border-bottom: 2px solid #cbd5e1;">
+                <td style="padding: 20px; color: var(--text-muted); padding-left: 40px;">Less: Operating Expenses</td>
+                <td style="padding: 20px; text-align: right; color: #ef4444;">-<span class="currency-symbol"></span><span id="pnl-expenses">0.00</span></td>
+              </tr>
+
+              <tr style="background: rgba(0, 136, 255, 0.05);">
+                <td style="padding: 25px 20px; font-weight: 800; font-size: 1.2rem; color: var(--sc-navy);">NET PROFIT</td>
+                <td style="padding: 25px 20px; text-align: right; font-weight: 900; font-size: 1.4rem; color: var(--sc-navy);"><span class="currency-symbol"></span><span id="pnl-net">0.00</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="view-inventory" style="display: none;">
+        <div class="header no-print">
+          <h1>Inventory</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary inv-secondary" onclick="printInventoryReport()">Print Stock List</button>
+            <button type="button" class="btn-primary inv-secondary" onclick="exportInventoryToExcel()">Export to Excel</button>
+            <button type="button" class="btn-primary" id="addProductBtn" onclick="openProductModal()">+ Add Product</button>
+          </div>
+        </div>
+
+        <div class="inv-totals no-print" id="inventoryTotals">
+          <div><span>Items in stock</span><strong id="inv-total-items">0</strong></div>
+          <div><span>Cost value</span><strong id="inv-total-cost">0.00</strong></div>
+          <div><span>Potential profit</span><strong id="inv-total-profit">0.00</strong></div>
+        </div>
+
+        <div class="inv-filters no-print">
+          <input type="text" id="invSearchInput" aria-label="Search inventory" placeholder="Search name, barcode, SKU or category..." oninput="filterInventoryUI()">
+          <button type="button" id="lowStockBtn" aria-pressed="false" onclick="toggleLowStock()">Low stock (0)</button>
+          <details>
+            <summary>Filter by date added</summary>
+            <div class="inv-dates">
+              <label>From <input type="date" id="invStartDate" onchange="filterInventoryUI()"></label>
+              <label>Until <input type="date" id="invEndDate" onchange="filterInventoryUI()"></label>
+            </div>
+          </details>
+          <button type="button" onclick="resetInventoryFilters()">Clear filters</button>
+        </div>
+
+        <div id="inventory-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Stock List</h2>
+          <p class="print-only" id="inventory-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead></thead>
+              <tbody id="inventoryTableBody">
+                <tr><td class="inv-empty">Loading inventory...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="productModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="productModalTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="productModalTitle">Add product</h2>
+          <p id="productSavedNote" class="saved-note" role="status"></p>
+          <div class="form-group" id="prodBranchGroup"><label for="prodBranch">Branch</label><select id="prodBranch"></select></div>
+          <div class="form-group"><label for="prodName">Name</label><input type="text" id="prodName" placeholder="e.g. 20kg Portland Cement"></div>
+          <div class="form-group"><label for="prodBarcode">Barcode (optional)</label><input type="text" id="prodBarcode" placeholder="Click here, then scan or type it"></div>
+          <div class="form-pair">
+            <div class="form-group"><label for="prodCategory">Category</label><input type="text" id="prodCategory" list="categoryList" placeholder="General"><datalist id="categoryList"></datalist></div>
+            <div class="form-group"><label for="prodUnit">Unit</label><select id="prodUnit"><option value="Pcs">Pcs</option><option value="Box">Box</option><option value="Pack">Pack</option><option value="Bottle">Bottle</option><option value="Dozen">Dozen</option><option value="Kg">Kg</option><option value="Litre">Litre</option><option value="Metre">Metre</option></select></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="prodCost">Cost price</label><input type="number" id="prodCost" min="0" step="0.01"></div>
+            <div class="form-group"><label for="prodPrice">Selling price</label><input type="number" id="prodPrice" min="0" step="0.01"></div>
+          </div>
+          <div class="form-group"><label for="prodStock">Stock</label><input type="number" id="prodStock" min="0" step="any"><small id="prodStockHint"></small></div>
+          <div class="form-group" id="prodPaidGroup"><label for="prodPaidFrom">Stock paid from</label><select id="prodPaidFrom"><option value="Bank">Bank / Other</option><option value="Till">Cash from the till</option></select></div>
+          <div class="form-group">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('prodPhotoInput').click()">📸 Photo</button>
+            <input type="file" id="prodPhotoInput" accept="image/*" hidden onchange="photoChosen('prod', this)">
+            <div id="prodPhotoBox" class="photo-box" style="display: none;"><img id="prodPhotoImg" alt="Product photo"><button type="button" onclick="setPhoto('prod', '')">Remove photo</button></div>
+          </div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeProductModal()">Cancel</button>
+            <button type="button" class="pos-back-btn" id="saveAnotherBtn" onclick="saveProduct(true)">Save &amp; Add Another</button>
+            <button type="button" class="btn-primary" id="saveProductBtn" onclick="saveProduct()">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="restockModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="restockTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="restockTitle">Restock</h2>
+          <p id="restockName"></p>
+          <div class="form-pair">
+            <div class="form-group"><label for="restockQty" id="restockQtyLabel">Quantity received</label><input type="number" id="restockQty" min="1" step="1" oninput="updateRestockSummary()"></div>
+            <div class="form-group"><label for="restockCost">Cost per item</label><input type="number" id="restockCost" min="0" step="0.01" oninput="updateRestockSummary()"></div>
+          </div>
+          <div class="form-group"><label for="restockPaidFrom">Paid from</label><select id="restockPaidFrom"><option value="Bank">Bank / Other</option><option value="Till">Cash from the till</option></select></div>
+          <p id="restockSummary" class="restock-summary"></p>
+          <small>The total is recorded in Finance, and this becomes the product's cost price.</small>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeRestockModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveRestockBtn" onclick="saveRestock()">Add Stock</button>
+          </div>
+          <h3>Restocks and corrections</h3>
+          <div id="restockHistory"></div>
+        </div>
+      </div>
+
+      <div id="view-pos" style="display: none;">
+        <div class="header no-print">
+          <h1>Steady Core POS — Checkout</h1>
+
+          <div style="display: flex; gap: 10px; align-items: center;">
+            <span id="network-status" style="padding: 5px 10px; border-radius: 4px; font-weight: bold; background: #d1fae5; color: #047857;">🟢 Online</span>
+            <button class="btn-primary" id="syncBtn" onclick="syncOfflineSales()" style="display: none; background-color: #f59e0b;">🔄 Sync Offline (<span id="offline-count">0</span>)</button>
+            <button class="btn-primary" onclick="openCloseShift()" style="background-color: #3b82f6;">🧾 Close Shift</button>
+            <button class="btn-primary" onclick="loadProducts()">Refresh Products</button>
+          </div>
+        </div>
+
+        <!-- Screen 1: product cards -->
+        <div id="posProductsScreen">
+        <div class="no-print" style="margin-bottom: 15px;">
+          <input type="text" id="posSearchInput" placeholder="Scan barcode or search by name/SKU..." onkeyup="filterPOSUI()" onkeypress="handleBarcodeScan(event)" autofocus style="width: 100%; padding: 12px; border-radius: 6px; border: 2px solid var(--sc-cyan); font-size: 1.1rem; box-shadow: inset 0 2px 4px rgba(0,0,0,0.05);">
+        </div>
+
+          <div class="pos-card-grid" id="posProductGrid">
+            <p style="color: var(--text-muted);">Loading products...</p>
+          </div>
+
+          <div class="pos-cart-bar no-print">
+            <span id="posCartSummary" aria-live="polite">Select a product to start a sale</span>
+            <button type="button" class="btn-primary" id="viewCartBtn" onclick="showPOSCart()" disabled>🛒 View Cart</button>
+          </div>
+        </div>
+
+        <!-- Screen 2: cart and payment, opened with View Cart -->
+        <div id="posCartScreen" style="display: none;">
+          <div class="cart-sidebar">
+            <button type="button" class="pos-back-btn" onclick="showPOSProducts()">← Back to products</button>
+            <h3>Current Sale</h3>
+
+            <div class="cart-items-container" id="cartItemsList">
+              <p style="color: var(--text-muted); text-align: center; margin-top: 20px;">Cart is empty</p>
+            </div>
+
+            <div class="cart-total">
+              Total: <span id="cartCurrencySymbol" style="font-weight:bold;"></span><span id="cartTotalAmount">0.00</span>
+            </div>
+
+            <div id="currencyConversionDiv" style="display: none; background: #e0f2fe; padding: 10px; border-radius: 6px; margin-bottom: 15px; border-left: 3px solid #0284c7; text-align: center;">
+              <span style="font-size: 0.85rem; color: #0284c7; font-weight: bold;">Customer Owes (Local Currency):</span><br>
+              <span style="font-size: 1.4rem; font-weight: bold; color: #0369a1;" id="convertedTotalAmount">0.00</span>
+            </div>
+
+            <div id="customerDetailsDiv" style="display: none; background: #f8fafc; padding: 10px; border-radius: 6px; margin-bottom: 15px; border-left: 3px solid #f59e0b;">
+              <input type="text" id="customerName" placeholder="Customer Name (Required)" style="width: 100%; padding: 8px; margin-bottom: 8px; border: 1px solid #ddd; border-radius: 4px;">
+              <input type="text" id="customerPhone" placeholder="Phone Number (Required)" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+              <label for="depositTender" style="display: block; margin-top: 8px; font-size: 0.75rem; font-weight: bold; color: #92400e;">Deposit paid with</label>
+              <select id="depositTender" onchange="calculateChange()" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; background: white;">
+                <option value="Cash (USD)">💵 Base Currency Cash</option>
+                <option value="Cash (ZiG)">💵 Local Currency 1 (e.g. ZiG)</option>
+                <option value="Swipe">💳 Swipe/Card</option>
+                <option value="EcoCash">📱 EcoCash/Mobile</option>
+              </select>
+              <div id="laybyDueGroup">
+                <label for="laybyDueDate" style="display: block; margin-top: 8px; font-size: 0.75rem; font-weight: bold; color: #92400e;">Pay in full by</label>
+                <input type="date" id="laybyDueDate" style="width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
+              </div>
+              <small id="depositLocalNote" style="display: block; margin-top: 6px; color: #92400e; font-weight: bold;"></small>
+            </div>
+
+            <div id="creditMarkupDiv" style="display: none; background: #fee2e2; padding: 15px; border-radius: 6px; margin-bottom: 15px; border-left: 3px solid #ef4444;">
+              <h4 style="margin-top:0; margin-bottom: 10px; color: #b91c1c; font-size: 0.9rem;">📝 Official Credit Terms</h4>
+
+              <div class="form-group" style="margin-bottom: 10px;">
+                <label style="font-size: 0.75rem; font-weight: bold; color: #ef4444;">Select Credit Package</label>
+                <select id="creditRuleSelect" onchange="updateCartUI()" style="width: 100%; padding: 8px; border: 1px solid #ef4444; border-radius: 4px; font-weight: bold; background: white;">
+                  <option value="">-- Choose Approved Package --</option>
+                </select>
+              </div>
+
+              <div class="form-group" style="margin-bottom: 0;">
+                <label style="font-size: 0.75rem; font-weight: bold; color: #ef4444;">Asset Description (Required)</label>
+                <input type="text" id="creditDescription" placeholder="e.g. Wardrobe, 4 Plate Stove..." style="width: 100%; padding: 8px; border: 1px solid #ef4444; border-radius: 4px; font-weight: bold;">
+              </div>
+
+              <div id="creditExpectedCollection" style="display:none; font-size: 0.85rem; color: #b91c1c; margin-top: 10px; padding: 10px; background: rgba(255,255,255,0.7); border-radius: 4px; border: 1px dashed #ef4444;"></div>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 15px;">
+              <select id="tenderType" onchange="toggleLaybyUI()" style="width: 100%; padding: 10px; border-radius: 6px; border: 1px solid #ddd; font-weight: bold; background-color: #f8fafc;">
+                <option value="Cash (USD)">💵 Base Currency Cash</option>
+                <option value="Cash (ZiG)">💵 Local Currency 1 (e.g. ZiG/Naira)</option>
+                <option value="Swipe">💳 Local Currency 2 (e.g. Swipe/Card)</option>
+                <option value="EcoCash">📱 Local Currency 3 (e.g. EcoCash/Mobile)</option>
+                <option value="Layby" style="color: #f59e0b;">📦 Layby (Deposit)</option>
+                <option value="Credit Sale" style="color: #ef4444;">🤝 Credit Sale (Account)</option>
+              </select>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 10px;">
+              <input type="number" id="amountReceived" placeholder="Amount Received" onkeyup="calculateChange()" style="width: 100%; padding: 10px; border-radius: 6px; border: 2px solid var(--sc-cyan); font-size: 1.1rem; font-weight: bold;">
+            </div>
+            <div style="font-size: 1.2rem; font-weight: bold; text-align: right; margin-bottom: 15px; color: var(--sc-navy);">
+              <span id="changeLabel">Change:</span> <span id="changeCurrencySymbol" style="font-weight:bold;"></span><span id="changeDueAmount">0.00</span>
+            </div>
+
+            <button class="btn-primary btn-checkout" id="checkoutBtn" onclick="submitCheckout()" style="background-color: var(--sc-cyan);">
+              Complete Sale
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-history" style="display: none;">
+        <div class="header no-print">
+          <h1>Transaction History</h1>
+          <button type="button" class="btn-primary inv-secondary" onclick="printAuditReport()">Print Audit</button>
+        </div>
+
+        <p id="historyError" class="load-error no-print" role="alert" style="display: none;"></p>
+
+        <div class="inv-totals no-print" id="historyTotals" style="display: none;">
+          <div><span>Sales</span><strong id="hist-count">0</strong></div>
+          <div><span>Revenue</span><strong id="hist-revenue">0.00</strong></div>
+          <div><span>By payment type</span><div id="hist-payments"></div></div>
+        </div>
+
+        <div class="inv-filters no-print">
+          <input type="text" id="historySearch" aria-label="Search sales" placeholder="Search receipt, customer, product or cashier..." oninput="renderHistory()">
+          <div class="hist-ranges" id="historyRanges">
+            <button type="button" data-range="0,0" onclick="setHistoryRange(0, 0)">Today</button>
+            <button type="button" data-range="1,1" onclick="setHistoryRange(1, 1)">Yesterday</button>
+            <button type="button" data-range="6,0" onclick="setHistoryRange(6, 0)">Last 7 days</button>
+          </div>
+          <div class="hist-dates">
+            <label>From <input type="date" id="historyStartDate" onchange="fetchHistory()"></label>
+            <label>Until <input type="date" id="historyEndDate" onchange="fetchHistory()"></label>
+          </div>
+        </div>
+
+        <div id="audit-print-area">
+          <h2 class="print-only" style="margin-bottom: 10px; text-align: center;">Steady Core POS — Transaction Audit</h2>
+          <p class="print-only" id="audit-print-meta" style="margin-bottom: 20px; text-align: center; color: gray;"></p>
+
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead></thead>
+              <tbody id="historyTableBody">
+                <tr><td class="inv-empty">Loading sales...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="voidModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="voidTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="voidTitle">Void this sale?</h2>
+          <p id="voidSaleName"></p>
+          <p>The stock goes back, the money comes out of Finance, and any layby or credit balance is cancelled. The sale stays in the list, marked as voided. This can't be undone.</p>
+          <div class="form-group"><label for="voidReason">Reason</label><input type="text" id="voidReason" maxlength="200" placeholder="e.g. Customer returned the item"></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeVoidModal()">Keep Sale</button>
+            <button type="button" class="btn-primary btn-danger" id="confirmVoidBtn" onclick="confirmVoid()">Void Sale</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-insights" style="display: none;">
+        <div class="header">
+          <h1>Business Insights</h1>
+          <button class="btn-primary" onclick="loadInsights()">Run AI Analysis</button>
+        </div>
+
+        <div class="card-container">
+          <div class="card">
+            <h3>Total Revenue</h3>
+            <h2 id="insight-revenue" style="color: var(--sc-cyan);">Loading...</h2>
+          </div>
+          <div class="card" style="border-left-color: #f59e0b;">
+            <h3>Total Profit</h3>
+            <h2 id="insight-profit" style="color: #f59e0b;">Loading...</h2>
+          </div>
+          <div class="card">
+            <h3>Total Sales</h3>
+            <h2 id="insight-sales">Loading...</h2>
+          </div>
+          <div class="card" style="border-left-color: #ef4444;">
+            <h3>Low Stock Alerts</h3>
+            <h2 id="insight-lowstock-count" style="color: #ef4444;">Loading...</h2>
+          </div>
+        </div>
+
+        <div class="card" style="border-left-color: var(--sc-navy);">
+          <h3>Chief AI Officer Briefing</h3>
+          <p id="insight-ai-advice" style="font-size: 1.1rem; line-height: 1.6; margin-top: 15px; color: var(--text-main);">
+            Click "Run AI Analysis" to generate your daily business briefing.
+          </p>
+        </div>
+
+        <div class="card" style="margin-top: 20px;">
+          <h3>Items Requiring Restock</h3>
+          <ul id="insight-lowstock-list" style="margin-top: 15px; padding-left: 20px; color: var(--text-muted); line-height: 1.8;">
+            <li>No data loaded yet.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div id="view-settings" style="display: none;">
+        <div class="header">
+          <h1>Admin Settings</h1>
+        </div>
+
+        <div class="settings-layout">
+          <div class="settings-nav">
+            <button class="settings-tab active" onclick="openSettingsTab('set-branches', this)">🏢 Manage Branches</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-staff', this)">👥 Staff &amp; Roles</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
+          </div>
+
+          <div class="settings-content-area">
+
+            <div id="set-branches" class="settings-panel active card futuristic-card" style="border-top: 5px solid var(--sc-navy) !important;">
+              <h3>Manage Branches</h3>
+              <div style="display: flex; gap: 10px; margin-bottom: 15px; margin-top: 15px;">
+                <input type="text" id="newBranchName" placeholder="New Branch Name">
+                <button class="btn-primary" onclick="uiAddBranch()">Add</button>
+              </div>
+              <ul id="settingsBranchList" style="list-style: none; padding: 0;">
+                <li style="color: gray;">Loading branches...</li>
+              </ul>
+            </div>
+
+            <div id="set-staff" class="settings-panel card futuristic-card" style="border-top: 5px solid #f59e0b !important;">
+              <h3>Manage Staff &amp; Users</h3>
+              <div class="form-group" style="display: flex; gap: 10px; margin-top: 15px;">
+                <input type="text" id="newUserName" placeholder="Staff Name" style="flex: 2;">
+                <input type="text" id="newUserPassword" placeholder="Set Password" style="flex: 1;">
+              </div>
+              <div class="form-group" style="display: flex; gap: 10px;">
+                <select id="newUserRole" style="flex: 1; padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+                  <option value="Cashier">Cashier</option>
+                  <option value="Manager">Manager</option>
+                  <option value="Admin">Admin</option>
+                </select>
+                <select id="newUserBranch" style="flex: 1; padding: 12px; border-radius: 6px; border: 1px solid #ddd;">
+                </select>
+              </div>
+              <button class="btn-primary" onclick="uiAddUser()" style="width: 100%; margin-bottom: 15px; background: #f59e0b;">Add Staff Member</button>
+              <ul id="settingsUserList" style="list-style: none; padding: 0;">
+                <li style="color: gray;">Loading staff...</li>
+              </ul>
+            </div>
+
+            <div id="set-credit" class="settings-panel card futuristic-card" style="border-top: 5px solid #ef4444 !important; padding: 30px;">
+              <h2 style="color: #ef4444; font-size: 1.5rem; margin-bottom: 5px;">Engine Configuration</h2>
+              <p style="font-size: 0.85rem; color: gray; margin-bottom: 20px;">Manage product rules, RBAC security, and networks.</p>
+
+              <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 20px; margin-bottom: 30px;">
+                <h3 style="font-size: 1.1rem; color: var(--text-main); margin-bottom: 15px;">Historical Data Migration</h3>
+                <div style="display: flex; gap: 10px; margin-bottom: 15px; flex-wrap: wrap;">
+                  <button class="btn-primary" onclick="downloadTemplate()" style="background: #64748b; font-size: 0.85rem; padding: 10px 15px; border-radius: 6px;">⬇️ Download Blank Template</button>
+                  <button class="btn-primary" onclick="document.getElementById('csvUpload').click()" style="background: var(--sc-cyan); font-size: 0.85rem; padding: 10px 15px; border-radius: 6px;">⬆️ Import Legacy CSV</button>
+                  <input type="file" id="csvUpload" accept=".csv" style="display: none;" onchange="importLegacyCSV(event)">
+                </div>
+                <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 15px;">
+                  Securely upload historical clients and active loans. This tool reconstructs amortization schedules for accurate arrears tracking and bypasses Live Vault Cash by routing opening balances to Retained Equity (GL 3000).
+                </p>
+                <div style="background: white; padding: 10px; border-left: 3px solid #f59e0b; border-radius: 4px;">
+                  <p style="font-size: 0.75rem; font-weight: bold; color: var(--text-main); margin-bottom: 5px;">REQUIRED CSV COLUMNS (Exact Order):</p>
+                  <p style="font-size: 0.75rem; color: gray; margin: 0; line-height: 1.4;">
+                    1. Client Name | 2. Entity Type (Individual/SME) | 3. ID Number | 4. Phone | 5. Unit | 6. Group Name (Leave blank if none) | 7. Product Name | 8. Original Principal | 9. Current Balance | 10. First Repayment Date (YYYY-MM-DD)
+                  </p>
+                </div>
+              </div>
+
+              <h3 style="font-size: 1.1rem; border-bottom: 2px solid #ef4444; padding-bottom: 8px; margin-bottom: 15px; display: inline-block;">Product Factory</h3>
+
+              <div style="display: flex; gap: 15px; margin-bottom: 15px; flex-wrap: wrap;">
+                <input type="text" id="newRuleName" placeholder="Product Name (e.g. Hire Purchase: Short-Term)" style="flex: 2; min-width: 200px;">
+                <input type="number" id="newRuleInterest" placeholder="Interest (%)" style="flex: 1; min-width: 100px;">
+                <input type="number" id="newRuleTerm" placeholder="Term (Days)" style="flex: 1; min-width: 100px;">
+              </div>
+
+              <div style="display: flex; gap: 15px; margin-bottom: 20px; flex-wrap: wrap;">
+                <input type="number" id="newRuleFee" placeholder="Admin Fee (%)" style="flex: 1; min-width: 100px;">
+                <input type="number" id="newRuleGrace" placeholder="Grace (Days)" style="flex: 1; min-width: 100px;">
+                <select id="newRuleFreq" style="flex: 1; padding: 12px; border-radius: 6px; border: 1px solid #ddd; background: #f8fafc; min-width: 120px;">
+                  <option value="Daily">Daily</option>
+                  <option value="Weekly">Weekly</option>
+                  <option value="Monthly">Monthly</option>
+                </select>
+                <select id="newRuleDays" style="flex: 1; padding: 12px; border-radius: 6px; border: 1px solid #ddd; background: #f8fafc; min-width: 180px;">
+                  <option value="All Days (Mon-Sun)">All Days (Mon-Sun)</option>
+                  <option value="Mon-Sat (Skip Sundays)">Mon-Sat (Skip Sundays)</option>
+                  <option value="Mon-Fri (Skip Weekends)">Mon-Fri (Skip Weekends)</option>
+                </select>
+              </div>
+
+              <button class="btn-primary" onclick="uiAddCreditRule()" style="width: 100%; margin-bottom: 30px; background: #ef4444; font-size: 1.1rem; padding: 12px;">💾 Save Product Rule</button>
+
+              <h3 style="font-size: 1.1rem; margin-bottom: 10px;">Active Portfolio Rules</h3>
+              <div class="table-scroll-container">
+                <table class="audit-table" style="width: 100%; border-collapse: collapse; text-align: left; font-size: 0.85rem;">
+                  <thead>
+                    <tr style="background-color: #ef4444; color: white;">
+                      <th style="padding: 12px;">Name</th>
+                      <th style="padding: 12px; text-align: center;">Int.</th>
+                      <th style="padding: 12px; text-align: center;">Term</th>
+                      <th style="padding: 12px; text-align: center;">Fee</th>
+                      <th style="padding: 12px; text-align: center;">Grace</th>
+                      <th style="padding: 12px; text-align: center;">Freq.</th>
+                      <th style="padding: 12px; text-align: center;">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="settingsCreditRulesList">
+                    <tr><td colspan="7" style="text-align: center; padding: 15px;">Loading rules...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="set-currency" class="settings-panel card futuristic-card" style="border-top: 5px solid #3b82f6 !important;">
+              <h3>Global Currency Settings</h3>
+              <p id="currencyNote" style="margin-top: 8px; color: var(--text-muted);"></p>
+              <div class="form-group" style="margin-bottom: 15px; margin-top: 15px;">
+                <label style="font-size: 0.8rem; font-weight: bold; color: #3b82f6;">1. Select Operating Country</label>
+                <select id="countrySelect" onchange="autoDetectCurrency()" style="border-color: #3b82f6; font-weight: bold; font-size: 1.1rem; background-color: #f8fafc;">
+                  <option value="">-- Choose Country --</option>
+                  <option value="Zimbabwe">Zimbabwe</option>
+                  <option value="South Africa">South Africa</option>
+                  <option value="Nigeria">Nigeria</option>
+                  <option value="Kenya">Kenya</option>
+                  <option value="Zambia">Zambia</option>
+                  <option value="Botswana">Botswana</option>
+                  <option value="Ghana">Ghana</option>
+                  <option value="Other">Other (Custom)</option>
+                </select>
+              </div>
+              <div class="form-group" style="margin-bottom: 20px; padding-bottom: 15px; border-bottom: 1px dashed #ddd;">
+                <label style="font-size: 0.8rem; font-weight: bold; color: gray;">2. Base Currency Symbol</label>
+                <input type="text" id="baseCurrencySymbol" placeholder="e.g. $ or ₦ or K" style="font-weight: bold; font-size: 1.2rem;">
+              </div>
+              <h3 style="font-size: 0.8rem; color: gray;">Local Exchange Rates (how much equals 1 of your base currency)</h3>
+              <div class="form-group">
+                <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Local Currency Rate 1 (e.g. ZiG / Naira)</label>
+                <input type="number" min="0" step="any" id="rateZiG" placeholder="e.g. 13.56">
+              </div>
+              <div class="form-group" style="display: flex; gap: 10px;">
+                <div style="flex: 1;">
+                  <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Local Rate 2 (e.g. Swipe / Card)</label>
+                  <input type="number" min="0" step="any" id="rateSwipe" placeholder="e.g. 15.0">
+                </div>
+                <div style="flex: 1;">
+                  <label style="font-size: 0.8rem; font-weight: bold; color: gray;">Local Rate 3 (e.g. EcoCash / M-Pesa)</label>
+                  <input type="number" min="0" step="any" id="rateEcoCash" placeholder="e.g. 15.0">
+                </div>
+              </div>
+              <button class="btn-primary" id="saveRatesBtn" onclick="saveExchangeRates()" style="width: 100%; background: #3b82f6;">Update System Currency</button>
+            </div>
+
+          </div>
+        </div>
+      </div>
+      <!-- ==========================================
+           SUPER ADMIN: client onboarding (Steady Core only — see STEADY_SUPER_ADMINS in app.js)
+           ========================================== -->
+      <div id="view-superadmin" style="display: none;">
+        <style>
+          #view-superadmin .sa-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+          #view-superadmin .sa-head h1 { font-size: 1.8rem; font-weight: 800; color: var(--sc-navy); }
+          #view-superadmin .sa-head p { color: gray; font-size: 0.9rem; margin-top: 5px; }
+          #view-superadmin .sa-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 20px; }
+          #view-superadmin .sa-stat { background: white; border: 1px solid #e2e8f0; border-left: 5px solid var(--sc-navy); border-radius: 12px; padding: 16px 18px; text-align: left; cursor: pointer; font-family: inherit; }
+          #view-superadmin .sa-stat:hover { border-color: var(--sc-cyan-bright); }
+          #view-superadmin .sa-stat .l { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: #6b7280; }
+          #view-superadmin .sa-stat .v { font-size: 1.8rem; font-weight: 800; margin-top: 6px; color: var(--sc-navy); }
+          #view-superadmin .sa-stat.warn { border-left-color: #d97706; } #view-superadmin .sa-stat.warn .v { color: #d97706; }
+          #view-superadmin .sa-stat.bad { border-left-color: #dc2626; } #view-superadmin .sa-stat.bad .v { color: #dc2626; }
+          #view-superadmin .sa-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+          #view-superadmin .sa-toolbar input { max-width: 320px; }
+          #view-superadmin .sa-chip { padding: 7px 14px; border-radius: 20px; border: 1px solid #e2e8f0; background: white; font-size: 0.85rem; font-weight: 600; color: #6b7280; cursor: pointer; }
+          #view-superadmin .sa-chip[aria-pressed="true"] { background: var(--sc-navy); color: white; border-color: var(--sc-navy); }
+          #view-superadmin table { width: 100%; border-collapse: collapse; font-size: 0.9rem; background: white; }
+          #view-superadmin th { text-align: left; padding: 12px; background: #f8fafc; color: #6b7280; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+          #view-superadmin td { padding: 12px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+          #view-superadmin .sa-name { font-weight: 700; color: var(--sc-navy); }
+          #view-superadmin .sa-meta { color: #6b7280; font-size: 0.82rem; margin-top: 3px; overflow-wrap: anywhere; }
+          #view-superadmin .sa-meta a { color: #16a34a; font-weight: 600; text-decoration: none; }
+          #view-superadmin .sa-late { color: #dc2626; font-weight: 700; }
+          #view-superadmin .sa-actions { white-space: nowrap; text-align: right; }
+          #view-superadmin .sa-btn { padding: 6px 12px; border-radius: 6px; font-size: 0.85rem; font-weight: 700; cursor: pointer; margin-left: 4px; border: 1px solid #e2e8f0; background: white; color: var(--sc-cyan); }
+          #view-superadmin .sa-btn.go { background: #16a34a; border-color: #16a34a; color: white; }
+          #view-superadmin .sa-btn.stop { color: #dc2626; border-color: #fecaca; }
+          #view-superadmin .sa-badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; }
+          #view-superadmin .sa-badge.pending { background: #fef3c7; color: #92400e; }
+          #view-superadmin .sa-badge.active { background: #dcfce7; color: #166534; }
+          #view-superadmin .sa-badge.suspended { background: #fee2e2; color: #991b1b; }
+          #view-superadmin .sa-empty { padding: 40px; text-align: center; color: #6b7280; }
+          .sa-dialog { border: none; border-radius: 14px; padding: 0; width: min(560px, 94vw); box-shadow: 0 25px 60px rgba(0,0,0,0.35); }
+          .sa-dialog::backdrop { background: rgba(4, 18, 41, 0.6); }
+          .sa-dialog form { padding: 26px 28px; }
+          .sa-dialog h3 { font-size: 1.2rem; color: var(--sc-navy); }
+          .sa-dialog .sa-sub { color: #6b7280; font-size: 0.88rem; margin-top: 4px; line-height: 1.5; }
+          .sa-dialog .sa-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+          .sa-dialog .sa-full { grid-column: 1 / -1; }
+          .sa-dialog label { display: block; font-size: 0.78rem; font-weight: 700; color: #6b7280; margin: 14px 0 6px; text-transform: uppercase; }
+          .sa-dialog input, .sa-dialog select, .sa-dialog textarea { width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 0.95rem; font-family: inherit; }
+          .sa-dialog .sa-buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+          .sa-dialog .sa-cancel { padding: 12px 20px; border-radius: 6px; border: 1px solid #e2e8f0; background: white; cursor: pointer; font-weight: bold; }
+          .sa-dialog .sa-msg { margin-top: 12px; color: #dc2626; font-size: 0.9rem; }
+          @media (max-width: 700px) { .sa-dialog .sa-grid { grid-template-columns: 1fr; } }
+        </style>
+
+        <div class="sa-head">
+          <div>
+            <h1>🛡️ Super Admin — Client Shops</h1>
+            <p>Approve new registrations, onboard clients, track payments and suspend shops.</p>
+          </div>
+          <button class="btn-primary" id="saAddBtn" onclick="saOpenAdd()">+ Onboard a client</button>
+        </div>
+
+        <!-- Shown when the till is on a PIN: the super admin proves it is them with the email's password -->
+        <div id="saLock" class="card" style="display: none; margin-bottom: 20px; max-width: 520px;">
+          <h3>🔒 Super Admin is locked</h3>
+          <p style="margin: 8px 0 14px; line-height: 1.6;">You are on a staff PIN. Enter the password for <strong id="saLockEmail"></strong> to open the client shops.</p>
+          <form onsubmit="saUnlock(event)" style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <input type="password" id="saLockPassword" placeholder="Account password" autocomplete="current-password" required style="flex: 1; min-width: 200px; padding: 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 1rem;">
+            <button type="submit" class="btn-primary" id="saLockBtn">Unlock</button>
+          </form>
+        </div>
+
+        <!-- Shown when this super admin's email is not confirmed yet -->
+        <div id="saVerify" class="card" style="display: none; border-left-color: #d97706; margin-bottom: 20px;">
+          <h3 style="color: #92400e;">Confirm your email first</h3>
+          <p style="margin: 8px 0 14px; line-height: 1.6;">To protect client accounts, the Super Admin module only works once your email address is confirmed. Send the link, click it in your inbox, then press “I’ve confirmed it”.</p>
+          <button class="btn-primary" onclick="sendVerificationLink(this)">Send confirmation link</button>
+          <button class="btn-primary" onclick="location.reload()" style="background: var(--sc-navy); margin-left: 8px;">I’ve confirmed it</button>
+        </div>
+
+        <div id="saBody">
+          <div class="sa-stats">
+            <button class="sa-stat warn" onclick="saSetFilter('pending')"><div class="l">Waiting approval</div><div class="v" id="saStatPending">–</div></button>
+            <button class="sa-stat" onclick="saSetFilter('active')"><div class="l">Active shops</div><div class="v" id="saStatActive">–</div></button>
+            <button class="sa-stat bad" onclick="saSetFilter('overdue')"><div class="l">Payment overdue</div><div class="v" id="saStatOverdue">–</div></button>
+            <button class="sa-stat bad" onclick="saSetFilter('suspended')"><div class="l">Suspended</div><div class="v" id="saStatSuspended">–</div></button>
+          </div>
+
+          <div class="sa-toolbar">
+            <input type="text" id="saSearch" placeholder="Search name, email or phone…" oninput="saRender()" aria-label="Search clients">
+            <div id="saChips" style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <button class="sa-chip" data-filter="all" aria-pressed="true" onclick="saSetFilter('all')">All</button>
+              <button class="sa-chip" data-filter="pending" aria-pressed="false" onclick="saSetFilter('pending')">Waiting</button>
+              <button class="sa-chip" data-filter="active" aria-pressed="false" onclick="saSetFilter('active')">Active</button>
+              <button class="sa-chip" data-filter="overdue" aria-pressed="false" onclick="saSetFilter('overdue')">Overdue</button>
+              <button class="sa-chip" data-filter="suspended" aria-pressed="false" onclick="saSetFilter('suspended')">Suspended</button>
+            </div>
+          </div>
+
+          <div class="table-scroll-container" style="max-height: none; border: 1px solid #e2e8f0; border-radius: 12px;">
+            <table>
+              <thead>
+                <tr><th>Business</th><th>Status</th><th>Plan</th><th>Paid until</th><th>Registered</th><th>Last seen</th><th></th></tr>
+              </thead>
+              <tbody id="saRows"><tr><td colspan="7" class="sa-empty">Loading clients…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Edit a client -->
+        <dialog class="sa-dialog" id="saEditDialog">
+          <form id="saEditForm" onsubmit="saSaveEdit(event)">
+            <h3 id="saEditTitle">Edit client</h3>
+            <p class="sa-sub" id="saEditSub"></p>
+            <div class="sa-grid">
+              <div class="sa-full"><label for="saEditName">Business name</label><input type="text" id="saEditName" required></div>
+              <div><label for="saEditWhatsapp">WhatsApp</label><input type="tel" id="saEditWhatsapp"></div>
+              <div>
+                <label for="saEditStatus">Status</label>
+                <select id="saEditStatus" onchange="saToggleReason()">
+                  <option value="pending">Waiting approval</option>
+                  <option value="active">Active</option>
+                  <option value="suspended">Suspended</option>
+                </select>
+              </div>
+              <div><label for="saEditPlan">Plan</label><input type="text" id="saEditPlan" list="saPlanOptions" placeholder="e.g. Monthly"></div>
+              <div><label for="saEditPaidUntil">Paid until</label><input type="date" id="saEditPaidUntil"></div>
+              <div class="sa-full" id="saEditReasonWrap"><label for="saEditReason">Reason for suspension (shown to the shop)</label><input type="text" id="saEditReason"></div>
+              <div class="sa-full"><label for="saEditNotes">Internal notes (not shown to the shop)</label><textarea id="saEditNotes" rows="3"></textarea></div>
+            </div>
+            <div class="sa-buttons">
+              <button type="button" class="sa-cancel" onclick="this.closest('dialog').close()">Cancel</button>
+              <button type="submit" class="btn-primary" id="saEditSave">Save</button>
+            </div>
+          </form>
+        </dialog>
+
+        <!-- Onboard a client directly -->
+        <dialog class="sa-dialog" id="saAddDialog">
+          <form id="saAddForm" onsubmit="saSaveAdd(event)">
+            <h3>Onboard a client</h3>
+            <p class="sa-sub">Creates the shop's login and opens it straight away. Send the client the email and password; they can change the password later.</p>
+            <div class="sa-grid">
+              <div class="sa-full"><label for="saAddName">Business name</label><input type="text" id="saAddName" required></div>
+              <div><label for="saAddEmail">Login email</label><input type="email" id="saAddEmail" required></div>
+              <div><label for="saAddPassword">Temporary password</label><input type="text" id="saAddPassword" required minlength="6"></div>
+              <div><label for="saAddWhatsapp">WhatsApp</label><input type="tel" id="saAddWhatsapp" placeholder="+263 77 123 4567"></div>
+              <div><label for="saAddPlan">Plan</label><input type="text" id="saAddPlan" list="saPlanOptions" placeholder="e.g. Monthly"></div>
+              <div><label for="saAddPaidUntil">Paid until</label><input type="date" id="saAddPaidUntil"></div>
+              <div class="sa-full"><label for="saAddNotes">Internal notes</label><textarea id="saAddNotes" rows="2"></textarea></div>
+            </div>
+            <p class="sa-msg" id="saAddMsg" role="status"></p>
+            <div class="sa-buttons">
+              <button type="button" class="sa-cancel" onclick="this.closest('dialog').close()">Cancel</button>
+              <button type="submit" class="btn-primary" id="saAddSave">Create shop</button>
+            </div>
+          </form>
+        </dialog>
+
+        <datalist id="saPlanOptions">
+          <option value="Trial"></option>
+          <option value="Monthly"></option>
+          <option value="Quarterly"></option>
+          <option value="Annual"></option>
+        </datalist>
+      </div>
+
+    </main>
+
+    <script>
+      function openSettingsTab(panelId, btnElement) {
+        document.querySelectorAll('.settings-panel').forEach(p => p.classList.remove('active'));
+        document.querySelectorAll('.settings-tab').forEach(b => b.classList.remove('active'));
+
+        document.getElementById(panelId).classList.add('active');
+        btnElement.classList.add('active');
+      }
+    </script>
+
+    <!-- 80mm receipt: hidden on screen, filled in by prepareReceipt() and only visible when printing -->
+    <div id="print-receipt">
+      <div class="receipt-header">
+        <h2 id="receipt-branch"></h2>
+        <p>Sales Receipt</p>
+        <p id="receipt-note" style="font-weight: bold;"></p>
+      </div>
+      <div class="receipt-meta">
+        <div>Receipt: <span id="receipt-id"></span></div>
+        <div>Date: <span id="receipt-date"></span></div>
+        <div>Cashier: <span id="receipt-cashier"></span></div>
+        <div>Payment: <span id="receipt-tender"></span></div>
+      </div>
+      <table class="receipt-table">
+        <thead>
+          <tr><th style="text-align: left;">Item</th><th style="text-align: center;">Qty</th><th style="text-align: right;">Amount</th></tr>
+        </thead>
+        <tbody id="receipt-items"></tbody>
+      </table>
+      <div class="receipt-total">TOTAL: <span id="receipt-total-amount"></span></div>
+      <div class="receipt-footer"></div>
+    </div>
+
+    <!-- 80mm shift report: filled in by printShift() and only visible when printing -->
+    <div id="print-zreport">
+      <div class="receipt-header">
+        <h2>Shift Report</h2>
+        <p id="z-branch"></p>
+      </div>
+      <div class="receipt-meta">
+        <div>From: <span id="z-since"></span></div>
+        <div>Closed: <span id="z-date"></span></div>
+        <div>Closed by: <span id="z-cashier"></span></div>
+      </div>
+      <table class="receipt-table"><tbody id="z-report-items"></tbody></table>
+    </div>
+
+    <!-- How much of a product sold by weight, volume or length -->
+    <div id="qtyModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="qtyTitle" style="display: none;">
+      <div class="sale-modal-box form-modal-box">
+        <h2 id="qtyTitle"></h2>
+        <p id="qtyPrice"></p>
+        <div class="form-group"><label for="qtyInput" id="qtyLabel"></label><input type="number" id="qtyInput" min="0" step="any" inputmode="decimal" oninput="updateQtyTotal()" onkeydown="if (event.key === 'Enter') saveQty()"></div>
+        <div class="sale-modal-row"><span>Price</span><strong id="qtyTotal"></strong></div>
+        <div class="sale-modal-actions">
+          <button type="button" class="pos-back-btn" onclick="closeQtyModal()">Cancel</button>
+          <button type="button" class="btn-primary" onclick="saveQty()">Add to Cart</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shown after every sale. The sale is already saved; this only decides whether to print. -->
+    <div id="saleCompleteModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="saleCompleteTitle" style="display: none;">
+      <div class="sale-modal-box">
+        <h2 id="saleCompleteTitle">Sale complete</h2>
+        <p id="saleCompleteReceiptId"></p>
+        <div class="sale-modal-row"><span>Total</span><strong id="saleCompleteTotal"></strong></div>
+        <div class="sale-modal-row"><span id="saleCompleteChangeLabel">Change</span><strong id="saleCompleteChange"></strong></div>
+        <p id="saleCompleteOffline" class="sale-modal-offline" style="display: none;">Saved on this device. It will upload by itself when the internet is back. Don't clear the browser's data before then.</p>
+        <p>Do you want to print a receipt?</p>
+        <div class="sale-modal-actions">
+          <button type="button" class="pos-back-btn" onclick="closeSaleComplete(false)">Cancel Printing</button>
+          <button type="button" class="btn-primary" id="printReceiptBtn" onclick="closeSaleComplete(true)">Print Receipt</button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      function switchView(viewName) {
+        document.getElementById('view-dashboard').style.display = 'none';
+        document.getElementById('view-inventory').style.display = 'none';
+        document.getElementById('view-pos').style.display = 'none';
+        document.getElementById('view-history').style.display = 'none';
+        document.getElementById('view-insights').style.display = 'none';
+        document.getElementById('view-finance').style.display = 'none';
+        document.getElementById('view-transfers').style.display = 'none';
+        document.getElementById('view-debtors').style.display = 'none';
+        document.getElementById('view-laybys').style.display = 'none';
+        document.getElementById('view-creditors').style.display = 'none';
+        document.getElementById('view-pnl').style.display = 'none';
+        document.getElementById('view-settings').style.display = 'none';
+        document.getElementById('view-superadmin').style.display = 'none';
+        document.getElementById('nav-superadmin').classList.remove('active');
+
+        if(document.getElementById('nav-dashboard')) document.getElementById('nav-dashboard').classList.remove('active');
+        if(document.getElementById('nav-pos')) document.getElementById('nav-pos').classList.remove('active');
+        if(document.getElementById('nav-inventory')) document.getElementById('nav-inventory').classList.remove('active');
+        if(document.getElementById('nav-history')) document.getElementById('nav-history').classList.remove('active');
+        if(document.getElementById('nav-insights')) document.getElementById('nav-insights').classList.remove('active');
+        if(document.getElementById('nav-finance')) document.getElementById('nav-finance').classList.remove('active');
+        if(document.getElementById('nav-transfers')) document.getElementById('nav-transfers').classList.remove('active');
+        if(document.getElementById('nav-debtors')) document.getElementById('nav-debtors').classList.remove('active');
+        document.getElementById('nav-laybys').classList.remove('active');
+        document.getElementById('nav-creditors').classList.remove('active');
+        if(document.getElementById('nav-pnl')) document.getElementById('nav-pnl').classList.remove('active');
+        if(document.getElementById('nav-settings')) document.getElementById('nav-settings').classList.remove('active');
+
+        if (viewName === 'dashboard') {
+          document.getElementById('view-dashboard').style.display = 'block';
+          document.getElementById('nav-dashboard').classList.add('active');
+          if(typeof loadDashboardUI === 'function') loadDashboardUI();
+        } else if (viewName === 'pos') {
+          document.getElementById('view-pos').style.display = 'block';
+          if(typeof showPOSProducts === 'function') showPOSProducts();
+          if(document.getElementById('nav-pos')) document.getElementById('nav-pos').classList.add('active');
+          if(typeof loadProducts === 'function') loadProducts();
+        } else if (viewName === 'inventory') {
+          document.getElementById('view-inventory').style.display = 'block';
+          document.getElementById('nav-inventory').classList.add('active');
+          if(typeof fetchInventory === 'function') fetchInventory();
+        } else if (viewName === 'history') {
+          document.getElementById('view-history').style.display = 'block';
+          document.getElementById('nav-history').classList.add('active');
+          document.getElementById('historySearch').value = '';
+          if(typeof setHistoryRange === 'function') setHistoryRange(0, 0);
+        } else if (viewName === 'insights') {
+          document.getElementById('view-insights').style.display = 'block';
+          document.getElementById('nav-insights').classList.add('active');
+        } else if (viewName === 'finance') {
+          document.getElementById('view-finance').style.display = 'block';
+          document.getElementById('nav-finance').classList.add('active');
+          document.getElementById('financeSearch').value = '';
+          if(typeof setFinanceRange === 'function') setFinanceRange(0, 0);
+        } else if (viewName === 'transfers') {
+          document.getElementById('view-transfers').style.display = 'block';
+          document.getElementById('nav-transfers').classList.add('active');
+          if(typeof loadTransferLogs === 'function') loadTransferLogs();
+        } else if (viewName === 'debtors') {
+          document.getElementById('view-debtors').style.display = 'block';
+          document.getElementById('nav-debtors').classList.add('active');
+          loadAccounts('credit');
+        } else if (viewName === 'laybys') {
+          document.getElementById('view-laybys').style.display = 'block';
+          document.getElementById('nav-laybys').classList.add('active');
+          loadAccounts('layby');
+        } else if (viewName === 'creditors') {
+          // Supplier bills are for managers and admins only
+          if (typeof canManageStock === 'function' && !canManageStock()) return switchView('pos');
+          document.getElementById('view-creditors').style.display = 'block';
+          document.getElementById('nav-creditors').classList.add('active');
+          loadCreditors();
+        } else if (viewName === 'pnl') {
+          document.getElementById('view-pnl').style.display = 'block';
+          if(document.getElementById('nav-pnl')) document.getElementById('nav-pnl').classList.add('active');
+          if(typeof loadPnLData === 'function') loadPnLData();
+        } else if (viewName === 'settings') {
+          document.getElementById('view-settings').style.display = 'block';
+          document.getElementById('nav-settings').classList.add('active');
+          if(typeof loadSettingsUI === 'function') loadSettingsUI();
+        } else if (viewName === 'superadmin') {
+          // Only for the super admin emails; anyone else lands on the dashboard
+          if (typeof canOpenSuperAdmin !== 'function' || !canOpenSuperAdmin()) return switchView('dashboard');
+          document.getElementById('view-superadmin').style.display = 'block';
+          document.getElementById('nav-superadmin').classList.add('active');
+          openSuperAdmin();
+        }
+      }
+    </script>
+
+    <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.1/firebase-auth-compat.js"></script>
+
+    <script src="app.js"></script>
+
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/sw.js')
+            .then(registration => {
+              console.log('Steady Core POS Offline Engine Active:', registration.scope);
+            })
+            .catch(err => {
+              console.error('Service Worker registration failed:', err);
+            });
+        });
+      }
+    </script>
+  </body>
+</html>

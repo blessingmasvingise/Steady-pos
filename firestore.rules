@@ -1,0 +1,108 @@
+rules_version = '2';
+
+// Steady Core POS — Firestore security rules
+//
+// Every shop is one signed-in Firebase account. Every record carries a
+// `tenantId` field equal to that account's uid, and a shop may only read or
+// write records whose tenantId is its own uid. A shop can only reach its data
+// while Steady Core has it marked active in `tenants`. Anything not listed
+// below is blocked.
+//
+// Super Admin module (in the POS): the two Steady Core super admin emails
+// below manage the `tenants` records — approving, suspending and onboarding
+// client shops.
+// They never see the shops' sales, stock or staff.
+//
+// Paste this whole file into: Firebase console → Firestore Database → Rules → Publish
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // ---------- Steady Core super admins (Super Admin module in the POS) ----------
+
+    // The same list is in app.js (STEADY_SUPER_ADMINS): change both together.
+    // The email must be confirmed, so nobody else can register one of these addresses and get in.
+    function isSuperAdmin() {
+      return signedIn() && request.auth.token.email != null
+          && request.auth.token.email_verified == true
+          && request.auth.token.email.lower() in ['makwavararatm@gmail.com',
+                                                  'blessingmasvingise22@gmail.com'];
+    }
+
+    // ---------- Shops ----------
+
+    // Steady Core has approved this shop and it is not suspended.
+    // Switch-over: until the end of January 2027 a shop with no record yet is let in too,
+    // because phones still running the old app (cached offline) never create one. The new
+    // app creates the record on sign-in, and from then on the status decides.
+    function shopActive() {
+      let tenant = /databases/$(database)/documents/tenants/$(request.auth.uid);
+      return exists(tenant)
+          ? get(tenant).data.status == 'active'
+          : request.time < timestamp.date(2027, 2, 1);
+    }
+
+    // The record being read, updated or deleted already belongs to this shop
+    function ownsExisting() {
+      return signedIn() && resource.data.tenantId == request.auth.uid && shopActive();
+    }
+
+    // The record being written will belong to this shop (it can't be handed to another shop)
+    function ownsIncoming() {
+      return signedIn() && request.resource.data.tenantId == request.auth.uid && shopActive();
+    }
+
+    function isShopCollection(name) {
+      return name in ['branches', 'users', 'products', 'history',
+                      'debtors', 'finance', 'transfers', 'settings',
+                      'stockLog', 'creditors'];
+    }
+
+    // ---------- Client shop accounts ----------
+    match /tenants/{tenantId} {
+      // A shop may read its own status; Steady Core admins see every shop
+      allow get: if signedIn() && (request.auth.uid == tenantId || isSuperAdmin());
+      allow list: if isSuperAdmin();
+
+      // A shop registers itself as waiting for approval. Until the end of January 2027,
+      // shops that were in use before approval was needed may record themselves as active.
+      allow create: if isSuperAdmin()
+                    || (signedIn() && request.auth.uid == tenantId
+                        && request.resource.data.email == request.auth.token.email
+                        && (request.resource.data.status == 'pending'
+                            || (request.resource.data.status == 'active'
+                                && request.resource.data.legacy == true
+                                && request.time < timestamp.date(2027, 2, 1))));
+
+      // Only Steady Core changes a shop's status, plan and payment details.
+      // The shop itself may only note when it last opened the app.
+      allow update: if isSuperAdmin()
+                    || (signedIn() && request.auth.uid == tenantId
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']));
+
+      // Shops are suspended, never deleted, so their history is kept
+      allow delete: if false;
+    }
+
+    // ---------- Shop data ----------
+    match /{collection}/{docId} {
+      // Opening a single record. A record that doesn't exist yet may be checked
+      // for (the app does this for the credit rules on first sign-in).
+      allow get: if isShopCollection(collection) && signedIn() && shopActive()
+                 && (resource == null || resource.data.tenantId == request.auth.uid);
+
+      // Lists and searches: the app must filter by tenantId, or the whole query is refused.
+      allow list: if isShopCollection(collection) && ownsExisting();
+
+      allow create: if isShopCollection(collection) && ownsIncoming();
+      allow update: if isShopCollection(collection) && ownsExisting() && ownsIncoming();
+      // Sales and stock history can never be deleted: a wrong sale is voided instead
+      allow delete: if isShopCollection(collection) && ownsExisting()
+                    && !(collection in ['history', 'stockLog']);
+    }
+  }
+}

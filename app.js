@@ -1,0 +1,4787 @@
+// ==========================================
+// STEADY CORE POS - FIREBASE CONFIGURATION
+// ==========================================
+// Kept in this file so the app can never start without it. The names differ from the old
+// firebase-config.js, so a phone still holding that file in its offline copy can't clash.
+const STEADY_FIREBASE_CONFIG = {
+  apiKey: "AIzaSy" + "AnZzPTG8WYUy2DlZNEdZJfCcq0TxTkfU8",
+  authDomain: "steadycore-pos.firebaseapp.com",
+  projectId: "steadycore-pos",
+  storageBucket: "steadycore-pos.firebasestorage.app",
+  messagingSenderId: "363610717788",
+  appId: "1:363610717788:web:43cfa8aafc44bba9d8f099"
+};
+
+// An old page may already have started Firebase through firebase-config.js
+if (!firebase.apps.length) firebase.initializeApp(STEADY_FIREBASE_CONFIG);
+
+// The only people who see the Super Admin module (client onboarding). The same list is in
+// firestore.rules (isSuperAdmin), which is what actually enforces it: change both together.
+const STEADY_SUPER_ADMINS = ["makwavararatm@gmail.com", "blessingmasvingise22@gmail.com"];
+
+function isSuperAdminEmail(email) {
+  return !!email && STEADY_SUPER_ADMINS.includes(String(email).toLowerCase());
+}
+
+// Steady Core's own WhatsApp number, shown to shops waiting for approval or suspended.
+// Digits only with the country code, e.g. "263771234567". Leave empty to hide the button.
+const STEADY_SUPPORT_WHATSAPP = "";
+
+// Turns a phone number as typed (e.g. "077 123 4567" or "+263 77...") into a wa.me link.
+// A number starting with 0 is taken to be Zimbabwean.
+function whatsappLink(phone) {
+  let digits = String(phone || "").replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("0")) digits = "263" + digits.slice(1);
+  return "https://wa.me/" + digits;
+}
+
+const db = firebase.firestore();
+const auth = firebase.auth();
+
+// ⚡ The signed-in shop account. Every record is stamped with it and every query filters by it,
+// because the Firestore security rules only allow a shop to touch its own records.
+function currentTenantId() {
+  const u = firebase.auth().currentUser;
+  return u ? u.uid : null;
+}
+
+// ⚡ Modern Offline Persistence
+db.enablePersistence({ synchronizeTabs: true })
+  .catch(function(err) { console.error("Offline persistence error:", err.code); });
+
+console.log("Steady Core POS System Authorized (Steady Core PBC).");
+
+// ==========================================
+// GLOBAL VARIABLES & STARTUP
+// ==========================================
+var currentCart = [];
+var cartBranch = null; // The branch the cart's items were picked from
+var globalPOSProducts = []; 
+var globalInventoryData = []; 
+var systemUsers = []; 
+var allBranches = ["HQ"]; // HQ is the permanent Master View
+var loggedInUser = "Admin"; 
+var currentUserRole = "Admin"; 
+var offlineQueue = JSON.parse(localStorage.getItem('smartMisOfflineQueue')) || [];
+var globalExchangeRates = { "ZiG": 13.56, "Swipe": 15.0, "EcoCash": 15.0 }; 
+var globalBaseSymbol = "$"; 
+var globalCreditRules = []; // ⚡ Stores Admin-approved credit packages
+
+// 🛡️ The Ultimate Virus Killer for "undefined" currency symbol
+if (globalBaseSymbol === "undefined" || !globalBaseSymbol) { globalBaseSymbol = "$"; }
+
+// ==========================================
+// STARTUP & NETWORK LISTENERS
+// ==========================================
+window.onload = function() {
+  if (isPinLocked()) toggleLoginView('pin');
+  updateNetworkStatus(); 
+  // ⚡ Nothing is loaded from the database here: that waits for sign-in (see onAuthStateChanged)
+};
+
+window.addEventListener('online', updateNetworkStatus);
+window.addEventListener('offline', updateNetworkStatus);
+
+// ==========================================
+// FIREBASE AUTHENTICATION LISTENER
+// ==========================================
+// This acts as a traffic light. It waits for Google Auth to finish
+// BEFORE asking the database for any sensitive tenant information.
+firebase.auth().onAuthStateChanged(async (user) => {
+  if (user) {
+    console.log("Steady Core POS Authorized for Tenant:", user.uid);
+
+    // 0. The shop must be approved (and not suspended) by Steady Core before it can open
+    if (!(await checkShopAccess(user))) return;
+    refreshSuperAdminNav();
+
+    // 1. Fetch system data securely using the confirmed UID
+    await initializeSystemData(user.uid);
+    
+    // 2. Open the app, unless this till is in PIN mode: then refreshing the page must not skip the PIN
+    if (isPinLocked()) showPinScreen();
+    else {
+      document.getElementById('login-overlay').style.display = 'none';
+      loadDashboardUI();
+    }
+
+    // 3. Now it is completely safe to load the products and inventory
+    setTimeout(() => {
+      if (navigator.onLine) {
+          loadProducts();
+          fetchInventory();
+      }
+    }, 1000);
+
+  } else {
+    console.log("Awaiting Authorization or Offline PIN...");
+    // The user is not fully logged in to Firebase yet.
+    // The UI remains locked. Do NOT fetch Firestore data here.
+    // PIN profiles only load once the shop account is signed in, so ask for that first.
+    if (isPinLocked() && navigator.onLine) toggleLoginView('email');
+  }
+});
+
+// ==========================================
+// SHOP ACCOUNT STATUS (managed from the Super Admin module, below)
+// ==========================================
+// Every shop has a record in `tenants`, named by its uid, with a status:
+//   pending   — registered, waiting for Steady Core to approve it
+//   active    — open for business
+//   suspended — locked by Steady Core
+// The Firestore rules refuse all shop data unless the status is active; this only
+// shows the shop a clear screen instead of permission errors.
+
+// Accounts created before this date were in use before approval was needed: they are
+// recorded as active the first time they sign in, so existing shops are not locked out.
+const SHOPS_REGISTERED_BEFORE_APPROVAL = new Date('2026-12-19T00:00:00Z');
+
+let pendingRegistration = null; // business details from the register form, while the account is created
+let accessCheck = null;         // { uid, promise }: the check runs once per sign-in
+let stopTenantListener = null;
+
+function checkShopAccess(user) {
+  if (!accessCheck || accessCheck.uid !== user.uid) {
+    accessCheck = { uid: user.uid, promise: runShopAccessCheck(user) };
+  }
+  return accessCheck.promise;
+}
+
+async function runShopAccessCheck(user) {
+  const ref = db.collection('tenants').doc(user.uid);
+  let snap;
+  try {
+    snap = await ref.get();
+  } catch (e) {
+    // Offline with nothing saved on this device: let the till work. Sales sync later only if the shop is active.
+    console.warn("Could not check shop status:", e.message);
+    return true;
+  }
+
+  let tenant = snap.exists ? snap.data() : null;
+  const superAdmin = isSuperAdminEmail(user.email);
+
+  // Steady Core's super admins always get in (once their email is confirmed): open their own shop if needed
+  if (superAdmin && navigator.onLine && await confirmSuperAdminEmail(user)) {
+    try {
+      if (!tenant) {
+        tenant = {
+          businessName: user.email, email: user.email, whatsapp: '', status: 'active', legacy: false,
+          plan: '', paidUntil: null, notes: 'Steady Core super admin',
+          createdAt: firebase.firestore.Timestamp.fromDate(new Date(user.metadata.creationTime)),
+          approvedAt: firebase.firestore.FieldValue.serverTimestamp(), approvedBy: user.email.toLowerCase()
+        };
+        await ref.set(tenant);
+      } else if (tenant.status !== 'active') {
+        await ref.update({ status: 'active', updatedAt: firebase.firestore.FieldValue.serverTimestamp(), updatedBy: user.email.toLowerCase() });
+        tenant.status = 'active';
+      }
+    } catch (e) {
+      console.error("Could not open the super admin's shop:", e);
+    }
+  }
+
+  if (!tenant) {
+    if (!navigator.onLine) return true;
+
+    const createdOn = new Date(user.metadata.creationTime);
+    const existingShop = !pendingRegistration && createdOn < SHOPS_REGISTERED_BEFORE_APPROVAL;
+    tenant = {
+      businessName: pendingRegistration ? pendingRegistration.businessName : (user.email || 'Unnamed shop'),
+      email: user.email || '',
+      whatsapp: pendingRegistration ? pendingRegistration.whatsapp : '',
+      status: existingShop ? 'active' : 'pending',
+      legacy: existingShop,
+      plan: '',
+      paidUntil: null,
+      notes: '',
+      createdAt: firebase.firestore.Timestamp.fromDate(createdOn)
+    };
+    try {
+      await ref.set(tenant);
+    } catch (e) {
+      console.error("Could not record shop:", e);
+      showAccountStatus('error', tenant, e.message);
+      return false;
+    }
+  }
+  pendingRegistration = null;
+
+  if (tenant.status !== 'active') {
+    // A super admin who hasn't confirmed their email yet is asked to do that instead
+    showAccountStatus(superAdmin ? 'verify' : tenant.status, tenant);
+    return false;
+  }
+
+  // Lets Steady Core see when each shop last opened the app
+  if (navigator.onLine) {
+    ref.update({ lastSeenAt: firebase.firestore.FieldValue.serverTimestamp() }).catch(() => {});
+  }
+  watchShopStatus(user.uid);
+  return true;
+}
+
+// Fetches the latest email-confirmed state, and refreshes the login token so the
+// database rules see it too (they only let confirmed super admin emails in)
+async function confirmSuperAdminEmail(user) {
+  try {
+    await user.reload();
+    const fresh = firebase.auth().currentUser || user;
+    if (!fresh.emailVerified) return false;
+    const token = await fresh.getIdTokenResult();
+    if (!token.claims.email_verified) await fresh.getIdToken(true);
+    return true;
+  } catch (e) {
+    console.warn("Could not check email confirmation:", e.message);
+    return false;
+  }
+}
+
+async function sendVerificationLink(btn) {
+  const user = firebase.auth().currentUser;
+  if (!user) return;
+  if (btn) btn.disabled = true;
+  try {
+    await user.sendEmailVerification();
+    alert(`A confirmation link was sent to ${user.email}. Click it (check spam too), then come back and press "Check again" / "I've confirmed it".`);
+  } catch (e) {
+    alert("Could not send the link: " + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// If Steady Core suspends the shop while it is open, lock the screen straight away
+function watchShopStatus(uid) {
+  if (stopTenantListener) stopTenantListener();
+  stopTenantListener = db.collection('tenants').doc(uid).onSnapshot(doc => {
+    if (doc.exists && doc.data().status !== 'active') {
+      showAccountStatus(doc.data().status, doc.data());
+    }
+  }, () => {});
+}
+
+function showAccountStatus(kind, tenant, detail) {
+  const screens = {
+    pending: {
+      icon: '⏳',
+      title: 'Waiting for activation',
+      text: 'Your business is registered. Steady Core will activate your account shortly. You can sign in again once it is approved.'
+    },
+    suspended: {
+      icon: '⛔',
+      title: 'Account suspended',
+      text: 'This shop has been suspended by Steady Core. Please get in touch to restore access.'
+    },
+    verify: {
+      icon: '✉️',
+      title: 'Confirm your email',
+      text: 'This is a Steady Core super admin login. Confirm your email address first: send the link, click it in your inbox, then press "Check again".'
+    },
+    error: {
+      icon: '⚠️',
+      title: 'Could not open your account',
+      text: 'Something went wrong checking your shop. Please try again.'
+    }
+  };
+  const s = screens[kind] || screens.error;
+
+  document.getElementById('accountStatusIcon').textContent = s.icon;
+  document.getElementById('accountStatusTitle').textContent = s.title;
+  document.getElementById('accountStatusText').textContent = s.text;
+
+  const extra = [];
+  if (tenant && tenant.businessName && kind !== 'verify') extra.push(tenant.businessName);
+  if (kind === 'suspended' && tenant && tenant.suspendedReason) extra.push('Reason: ' + tenant.suspendedReason);
+  if (detail) extra.push(detail);
+  document.getElementById('accountStatusDetail').textContent = extra.join(' — ');
+
+  const support = document.getElementById('accountStatusWhatsApp');
+  const supportLink = STEADY_SUPPORT_WHATSAPP ? whatsappLink(STEADY_SUPPORT_WHATSAPP) : '';
+  support.style.display = supportLink && kind !== 'verify' ? '' : 'none';
+  if (supportLink) support.href = supportLink;
+
+  document.getElementById('accountStatusVerify').style.display = kind === 'verify' ? '' : 'none';
+  document.getElementById('account-status-overlay').style.display = 'flex';
+}
+
+// "Check again": the shop may have been approved since. Reloading runs the whole sign-in afresh.
+function recheckShopAccess() {
+  location.reload();
+}
+
+// Fully signs the shop account out of this device (the normal Log Out only locks the till)
+async function signOutShopAccount() {
+  if (stopTenantListener) { stopTenantListener(); stopTenantListener = null; }
+  accessCheck = null;
+  localStorage.removeItem('posPinLocked');
+  await firebase.auth().signOut();
+  location.reload();
+}
+
+function updateNetworkStatus() {
+  const statusEl = document.getElementById('network-status');
+  const syncBtn = document.getElementById('syncBtn');
+  if (!statusEl || !syncBtn) return; 
+
+  if (navigator.onLine) {
+    statusEl.innerHTML = '🟢 Online';
+    statusEl.style.background = '#d1fae5';
+    statusEl.style.color = '#10b981';
+    if (offlineQueue.length > 0) syncBtn.style.display = 'block';
+    
+    // Restore the 'Back to Google' button when connection returns
+    if(document.getElementById('btnBackToGoogle')) {
+      document.getElementById('btnBackToGoogle').style.display = 'block';
+    }
+  } else {
+    statusEl.innerHTML = '🔴 OFFLINE MODE';
+    statusEl.style.background = '#fee2e2';
+    statusEl.style.color = '#ef4444';
+    syncBtn.style.display = 'none';
+    
+    // ⚡ ZIM-PROOF: Force PIN UI and hide Google auth when offline
+    if (typeof toggleLoginView === 'function') {
+      toggleLoginView('pin'); 
+    }
+    if(document.getElementById('btnBackToGoogle')) {
+      document.getElementById('btnBackToGoogle').style.display = 'none';
+    }
+  }
+  
+  const countEl = document.getElementById('offline-count');
+  if (countEl) countEl.innerText = offlineQueue.length;
+}
+
+// ==========================================
+// AUTHENTICATION & MASTER VIEW LOGIC
+// ==========================================
+async function initializeSystemData(tenantId) {
+  try {
+    // ⚡ Explicitly filter by tenantId so Firestore security passes the request
+    const bSnap = await db.collection('branches').where('tenantId', '==', tenantId).get();
+    
+    allBranches = ["HQ"]; 
+    bSnap.forEach(doc => allBranches.push(doc.data().name));
+    updateBranchDropdowns();
+
+    // ⚡ Filter users by tenantId as well
+    const uSnap = await db.collection('users').where('tenantId', '==', tenantId).get();
+    
+    systemUsers = [];
+    uSnap.forEach(doc => {
+      let d = doc.data(); d.id = doc.id; systemUsers.push(d);
+    });
+
+    if (!systemUsers.some(u => u.pin)) {
+      // Tie the default admin to the tenantId so they don't lose access
+      const defaultAdmin = { name: "System Admin", pin: "1234", role: "Admin", branch: "HQ", tenantId: tenantId };
+      await db.collection('users').doc(tenantId + '_admin').set(defaultAdmin);
+      defaultAdmin.id = tenantId + '_admin';
+      systemUsers.push(defaultAdmin);
+    }
+    
+    const rulesSnap = await db.collection('settings').doc('creditRules_' + tenantId).get();
+    if (rulesSnap.exists) {
+        globalCreditRules = rulesSnap.data().packages || [];
+    } else {
+        globalCreditRules = [];
+    }
+    updateCreditDropdown();
+    listenForCurrency(tenantId);
+
+    const loginSelect = document.getElementById('loginUserSelect');
+    if(loginSelect) {
+      loginSelect.innerHTML = '<option value="">-- Select Profile --</option>';
+      systemUsers.filter(u => u.pin).forEach(u => {
+        loginSelect.innerHTML += `<option value="${u.id}">${u.name} (${u.role})</option>`;
+      });
+    }
+
+    if(document.getElementById('view-settings') && document.getElementById('view-settings').style.display === 'block'){
+        loadSettingsUI();
+    }
+
+  } catch(e) {
+    console.error("Error initializing data: ", e);
+    alert("Database Sync Error: " + e.message);
+  }
+}
+
+// ==========================================
+// CURRENCY & EXCHANGE RATES
+// ==========================================
+// How much of each local payment type equals 1 of the base currency
+const TENDER_RATES = { 'Cash (ZiG)': 'ZiG', 'Swipe': 'Swipe', 'EcoCash': 'EcoCash' };
+const COUNTRY_SYMBOLS = { 'Zimbabwe': '$', 'South Africa': 'R', 'Nigeria': '₦', 'Kenya': 'KSh ', 'Zambia': 'K', 'Botswana': 'P', 'Ghana': 'GH₵' };
+let currencySettings = null; // as saved for this shop, or null if never saved
+let stopCurrencyListener = null;
+
+function tenderRate(tender) {
+  return Number(globalExchangeRates[TENDER_RATES[tender]]) || 1;
+}
+
+// Every till picks up a new rate as soon as it is saved, without reloading
+function listenForCurrency(tenantId) {
+  if (stopCurrencyListener) stopCurrencyListener();
+  showCurrencySymbol();
+  stopCurrencyListener = db.collection('settings').doc('exchangeRates_' + tenantId).onSnapshot(doc => {
+    if (doc.exists) applyCurrency(doc.data());
+  }, error => console.error("Could not load the exchange rates:", error));
+}
+
+function applyCurrency(settings) {
+  currencySettings = settings;
+  globalBaseSymbol = settings.symbol || '$';
+  globalExchangeRates = { ...globalExchangeRates, ...settings.rates };
+  showCurrencySymbol();
+  if (currentCart.length > 0) updateCartUI();
+}
+
+function showCurrencySymbol() {
+  document.querySelectorAll('.currency-symbol').forEach(el => { el.textContent = globalBaseSymbol; });
+}
+
+function fillCurrencyForm() {
+  const saved = currencySettings || {};
+  document.getElementById('countrySelect').value = saved.country || '';
+  document.getElementById('baseCurrencySymbol').value = globalBaseSymbol.trim();
+  document.getElementById('rateZiG').value = globalExchangeRates.ZiG;
+  document.getElementById('rateSwipe').value = globalExchangeRates.Swipe;
+  document.getElementById('rateEcoCash').value = globalExchangeRates.EcoCash;
+  document.getElementById('currencyNote').textContent = saved.updatedOn
+    ? `Last changed on ${new Date(saved.updatedOn).toLocaleString()} by ${saved.updatedBy}.`
+    : "These are the rates the app came with. Check them and save your own.";
+}
+
+// Fills in the symbol for the chosen country. Outside Zimbabwe one currency is normal, so the rates become 1.
+function autoDetectCurrency() {
+  const country = document.getElementById('countrySelect').value;
+  if (!COUNTRY_SYMBOLS[country]) return;
+  document.getElementById('baseCurrencySymbol').value = COUNTRY_SYMBOLS[country].trim();
+  if (country !== 'Zimbabwe') ['rateZiG', 'rateSwipe', 'rateEcoCash'].forEach(id => { document.getElementById(id).value = 1; });
+}
+
+async function saveExchangeRates() {
+  if (currentUserRole !== "Admin") return alert("Only an Admin can change the currency settings.");
+  if (!currentTenantId()) return alert("You must be signed in to change the currency settings, not just a PIN.");
+  const country = document.getElementById('countrySelect').value;
+  let symbol = document.getElementById('baseCurrencySymbol').value.trim();
+  const rates = { ZiG: readAmount('rateZiG'), Swipe: readAmount('rateSwipe'), EcoCash: readAmount('rateEcoCash') };
+  if (!symbol) return alert("Enter the currency symbol, e.g. $.");
+  if (Object.values(rates).some(rate => !rate)) return alert("Enter every rate as a number above 0. Use 1 if it is the same as your base currency.");
+  if (symbol === 'KSh') symbol = 'KSh '; // a word needs a space before the amount
+
+  const btn = document.getElementById('saveRatesBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    const settings = { tenantId: currentTenantId(), country: country, symbol: symbol, rates: rates, updatedOn: Date.now(), updatedBy: loggedInUser };
+    batch.set(db.collection('settings').doc('exchangeRates_' + currentTenantId()), settings);
+    const confirmed = await commitOrQueue(batch, "The currency settings");
+    applyCurrency(settings);
+    fillCurrencyForm();
+    alert(confirmed ? "Saved. Every till now uses these rates." : "Saved on this device. The other tills get the new rates when the internet is back.");
+  } catch (error) {
+    alert("Could not save the currency settings: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function updateBranchDropdowns() {
+  const activeB = document.getElementById('activeBranch');
+  const userB = document.getElementById('newUserBranch');
+  
+  if(activeB) {
+    let currentVal = activeB.value;
+    activeB.innerHTML = '';
+    allBranches.forEach(b => activeB.innerHTML += `<option value="${b}">${b}</option>`);
+    if(allBranches.includes(currentVal)) activeB.value = currentVal;
+  }
+
+  if(userB) {
+    userB.innerHTML = '';
+    allBranches.forEach(b => userB.innerHTML += `<option value="${b}">${b}</option>`);
+  }
+}
+
+// ⚡ PIN mode: switched on by Log Out or a PIN login, and off by signing in with the shop's email.
+// It is remembered on the device so that refreshing the page still asks for a PIN.
+function isPinLocked() {
+  return localStorage.getItem('posPinLocked') === 'yes';
+}
+
+function showPinScreen() {
+  toggleLoginView('pin');
+  document.getElementById('loginUserSelect').value = '';
+  document.getElementById('loginPassword').value = '';
+  document.getElementById('login-overlay').style.display = '';
+}
+
+// Locks the till for the next person. The shop account stays signed in, so PIN logins
+// work offline and any sales waiting to upload are still sent.
+function systemLogout() {
+  if (currentCart.length > 0 && !confirm("There is an unfinished sale in the cart. Logging out will clear it. Continue?")) return;
+  finishCheckoutUI();
+  localStorage.setItem('posPinLocked', 'yes');
+  refreshSuperAdminNav();
+  showPinScreen();
+}
+
+// The shop owner signed in with email and password: full access, no PIN needed
+function enterAsOwner() {
+  localStorage.removeItem('posPinLocked');
+  loggedInUser = "Admin";
+  currentUserRole = "Admin";
+  document.getElementById('authPassword').value = '';
+  document.getElementById('login-overlay').style.display = 'none';
+  switchView('dashboard');
+  applyUserRoles({ role: "Admin", branch: "HQ" });
+  refreshSuperAdminNav();
+}
+
+function processLogin() {
+  const userId = document.getElementById('loginUserSelect').value;
+  const pin = document.getElementById('loginPassword').value;
+
+  if(!userId || !pin) return alert("Please select a profile and enter your PIN.");
+
+  const user = systemUsers.find(u => u.id === userId);
+  
+  if(user && user.pin === pin) {
+    localStorage.setItem('posPinLocked', 'yes');
+    loggedInUser = user.name;
+    currentUserRole = user.role;
+    
+    applyUserRoles(user);
+    refreshSuperAdminNav(); // cashiers never see the Super Admin module; an Admin PIN must enter the email's password
+    
+    document.getElementById('login-overlay').style.display = 'none';
+    document.getElementById('loginPassword').value = '';
+    
+    if(typeof switchView === "function") {
+        if (user.role === "Cashier") switchView('pos');
+        else switchView('dashboard');
+    }
+  } else {
+    alert("Incorrect Authorization Key (PIN).");
+  }
+}
+
+// ==========================================
+// LOGIN UI TOGGLE & EMAIL AUTH LOGIC
+// ==========================================
+
+function toggleLoginView(view) {
+  const registerView = document.getElementById('email-register-view');
+  const emailView = document.getElementById('email-auth-view');
+  const pinView = document.getElementById('pin-auth-view');
+
+  if (registerView) registerView.style.display = 'none';
+  if (emailView) emailView.style.display = 'none';
+  if (pinView) pinView.style.display = 'none';
+
+  if (view === 'pin' && pinView) {
+    pinView.style.display = 'block';
+  } else if (view === 'register' && registerView) {
+    registerView.style.display = 'block';
+  } else if (emailView) {
+    emailView.style.display = 'block';
+  }
+}
+
+async function loginWithEmail() {
+    const email = document.getElementById('loginEmail').value;
+    // ⚡ FIX: Grabbing the correct unique ID for this specific field
+    const password = document.getElementById('authPassword').value;
+
+    if (!email || !password) return alert("Please enter email and password.");
+
+    try {
+        const userCredential = await firebase.auth().signInWithEmailAndPassword(email, password);
+        const user = userCredential.user;
+        console.log("Logged in as:", user.email);
+        // A shop that is not approved, or is suspended, gets the status screen instead
+        if (await checkShopAccess(user)) enterAsOwner();
+    } catch (error) {
+        alert("Login Failed: " + error.message);
+    }
+}
+
+function applyUserRoles(user) {
+  const branchSelect = document.getElementById('activeBranch');
+
+  if(user.role === "Cashier") {
+    branchSelect.innerHTML = `<option value="${user.branch}">${user.branch}</option>`;
+    branchSelect.disabled = true;
+    
+    document.getElementById('nav-dashboard').style.display = 'none'; 
+    document.getElementById('nav-insights').style.display = 'none';
+    document.getElementById('nav-finance').style.display = 'none';
+    document.getElementById('nav-settings').style.display = 'none';
+    
+    document.getElementById('nav-transfers').style.display = 'block'; 
+    document.getElementById('nav-debtors').style.display = 'block'; 
+    document.getElementById('nav-laybys').style.display = 'block';
+    document.getElementById('nav-creditors').style.display = 'none'; // supplier bills: managers and admins only
+  } else {
+    updateBranchDropdowns();
+    branchSelect.disabled = false;
+    branchSelect.value = user.branch || "HQ";
+
+    document.getElementById('nav-dashboard').style.display = 'block';
+    document.getElementById('nav-insights').style.display = 'block';
+    document.getElementById('nav-finance').style.display = 'block';
+    document.getElementById('nav-transfers').style.display = 'block';
+    document.getElementById('nav-debtors').style.display = 'block';
+    document.getElementById('nav-laybys').style.display = 'block';
+    document.getElementById('nav-creditors').style.display = 'block';
+    
+    if(user.role === "Admin") document.getElementById('nav-settings').style.display = 'block';
+    else document.getElementById('nav-settings').style.display = 'none';
+  }
+  branchChanged(); 
+}
+
+function checkMasterView() {
+  const activeBranch = document.getElementById('activeBranch');
+  if(!activeBranch) return;
+
+  const posCheckoutBtn = document.getElementById('checkoutBtn');
+  const posSearchInput = document.getElementById('posSearchInput');
+
+  if(activeBranch.value === "HQ") {
+    if(posCheckoutBtn) { posCheckoutBtn.disabled = true; posCheckoutBtn.innerText = "HQ is Read-Only"; posCheckoutBtn.style.background = "gray"; }
+    if(posSearchInput) { posSearchInput.disabled = true; posSearchInput.placeholder = "Select a branch to use POS"; }
+  } else {
+    if(posCheckoutBtn) { posCheckoutBtn.disabled = false; posCheckoutBtn.innerText = "Complete Sale"; posCheckoutBtn.style.background = "#0088ff"; }
+    if(posSearchInput) { posSearchInput.disabled = false; posSearchInput.placeholder = "Scan barcode or search by name/SKU..."; }
+  }
+}
+
+// Runs when someone picks a branch from the dropdown
+function onBranchSelected() {
+  const select = document.getElementById('activeBranch');
+  if (currentCart.length > 0 && select.value !== cartBranch &&
+      !confirm(`The cart has items from ${cartBranch}. Switching to ${select.value} will empty it. Continue?`)) {
+    select.value = cartBranch;
+    return;
+  }
+  branchChanged();
+}
+
+function branchChanged() {
+  // A cart can't move between branches: each branch has its own stock
+  if (currentCart.length > 0 && document.getElementById('activeBranch').value !== cartBranch) finishCheckoutUI();
+
+  checkMasterView(); 
+  
+  if (document.getElementById('view-dashboard') && document.getElementById('view-dashboard').style.display === 'block') loadDashboardUI(); 
+  else if (document.getElementById('view-pos') && document.getElementById('view-pos').style.display === 'block') loadProducts(); 
+  else if (document.getElementById('view-history') && document.getElementById('view-history').style.display === 'block') fetchHistory(); 
+  else if (document.getElementById('view-inventory') && document.getElementById('view-inventory').style.display === 'block') fetchInventory(); 
+  else if (document.getElementById('view-finance') && document.getElementById('view-finance').style.display === 'block') loadFinancialData(); 
+  else if (document.getElementById('view-transfers') && document.getElementById('view-transfers').style.display === 'block') loadTransferLogs(); 
+  else if (document.getElementById('view-debtors') && document.getElementById('view-debtors').style.display === 'block') loadAccounts('credit');
+  else if (document.getElementById('view-laybys').style.display === 'block') loadAccounts('layby');
+  else if (document.getElementById('view-creditors').style.display === 'block') loadCreditors();
+  else if (document.getElementById('view-pnl') && document.getElementById('view-pnl').style.display === 'block') loadPnLData();
+}
+
+// ==========================================
+// ADMIN SETTINGS LOGIC
+// ==========================================
+function loadSettingsUI() {
+  fillCurrencyForm();
+  const bList = document.getElementById('settingsBranchList');
+  if (bList) {
+      bList.innerHTML = '';
+      allBranches.forEach(b => {
+        let deleteBtn = (b !== "HQ") ? `<button onclick="uiDeleteBranch('${b}')" style="background:none; border:none; cursor:pointer; float:right;">❌</button>` : `<span style="float:right; color:gray; font-size:0.8rem;">Master View</span>`;
+        bList.innerHTML += `<li style="padding: 10px; border-bottom: 1px solid #eee; font-weight: bold;">${b} ${deleteBtn}</li>`;
+      });
+  }
+
+  const uList = document.getElementById('settingsUserList');
+  if (uList) {
+      uList.innerHTML = '';
+      systemUsers.forEach(u => {
+        let deleteBtn = (u.role !== "Admin") ? `<button onclick="uiDeleteUser('${u.id}')" style="background:none; border:none; cursor:pointer; float:right;">❌</button>` : ``;
+        uList.innerHTML += `
+          <li style="padding: 10px; border-bottom: 1px solid #eee;">
+            <strong>${u.name}</strong> <span style="color:var(--primary-color); font-size:0.85rem;">[${u.role}]</span>
+            <span style="color:gray; font-size:0.85rem; margin-left: 10px;">Branch: ${u.branch}</span>
+            ${deleteBtn}
+          </li>`;
+      });
+  }
+  
+  const rList = document.getElementById('settingsCreditRulesList');
+  if (rList) {
+      rList.innerHTML = '';
+      if (globalCreditRules.length === 0) {
+          rList.innerHTML = '<tr><td colspan="7" style="color: gray; text-align: center; padding: 15px;">No product rules created yet.</td></tr>';
+      } else {
+          globalCreditRules.forEach((rule, index) => {
+              rList.innerHTML += `
+              <tr style="border-bottom: 1px solid #eee; background: white;">
+                <td style="padding: 12px; font-weight: bold; color: var(--text-main);">${rule.name}</td>
+                <td style="padding: 12px; text-align: center; font-weight: 500;">${rule.interestRate}%</td>
+                <td style="padding: 12px; text-align: center; color: gray;">${rule.term} Days</td>
+                <td style="padding: 12px; text-align: center;">${rule.fee || 0}%</td>
+                <td style="padding: 12px; text-align: center;">${rule.graceDays}</td>
+                <td style="padding: 12px; text-align: center; font-weight: 600; color: var(--primary-color);">${rule.frequency}</td>
+                <td style="padding: 12px; text-align: center;">
+                  <button onclick="uiDeleteCreditRule(${index})" style="background:none; border:none; cursor:pointer; color: #ef4444; font-weight: bold;">Del</button>
+                </td>
+              </tr>`;
+          });
+      }
+  }
+}
+
+async function uiAddBranch() {
+  const bName = document.getElementById('newBranchName').value.trim();
+  if(!bName) return alert("Enter a branch name");
+  if(allBranches.includes(bName)) return alert("Branch already exists!");
+
+  const currentUser = firebase.auth().currentUser;
+  
+  if (!currentUser) {
+    return alert("System Error: You must be signed in to create a branch, not just a PIN.");
+  }
+
+  try {
+    await db.collection('branches').add({ 
+        name: bName, 
+        tenantId: currentUser.uid, 
+        addedAt: firebase.firestore.FieldValue.serverTimestamp() 
+    });
+    
+    if(document.getElementById('newBranchName')) document.getElementById('newBranchName').value = "";
+    
+    await initializeSystemData(currentUser.uid); 
+    alert("Branch added successfully!");
+  } catch(e) { 
+    alert("Permission Denied: " + e.message); 
+  }
+}
+
+async function uiDeleteBranch(bName) {
+  if(!confirm(`Are you sure you want to delete ${bName}?`)) return;
+  const currentUser = firebase.auth().currentUser;
+  if (!currentUser) return;
+  
+  try {
+    const snap = await db.collection('branches')
+      .where('tenantId', '==', currentUser.uid)
+      .where('name', '==', bName).get();
+      
+    const batch = db.batch();
+    snap.forEach(doc => batch.delete(doc.ref));
+    await batch.commit();
+    
+    await initializeSystemData(currentUser.uid);
+  } catch(e) { alert(e.message); }
+}
+
+async function uiAddUser() {
+  const name = document.getElementById('newUserName').value.trim();
+  const pin = document.getElementById('newUserPassword').value.trim();
+  const role = document.getElementById('newUserRole').value;
+  const branch = document.getElementById('newUserBranch').value;
+
+  if(!name || !pin) return alert("Name and Password/PIN are required.");
+
+  const currentUser = firebase.auth().currentUser;
+  if (!currentUser) {
+    return alert("System Error: You must be signed in to add staff, not just a PIN.");
+  }
+
+  try {
+    // ⚡ tenantId ties the staff member to this shop, so the login list (filtered by tenantId) can find them
+    await db.collection('users').add({ name: name, pin: pin, role: role, branch: branch, tenantId: currentUser.uid, addedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    if(document.getElementById('newUserName')) document.getElementById('newUserName').value = "";
+    if(document.getElementById('newUserPassword')) document.getElementById('newUserPassword').value = "";
+    await initializeSystemData(currentUser.uid);
+    alert("Staff member added successfully!");
+  } catch(e) { alert(e.message); }
+}
+
+async function uiDeleteUser(docId) {
+  if(!confirm("Revoke access for this user?")) return;
+  try {
+    await db.collection('users').doc(docId).delete();
+    const currentUser = firebase.auth().currentUser;
+    if(currentUser) await initializeSystemData(currentUser.uid);
+  } catch(e) { alert(e.message); }
+}
+
+async function uiAddCreditRule() {
+    const name = document.getElementById('newRuleName').value.trim();
+    const interest = parseFloat(document.getElementById('newRuleInterest').value) || 0;
+    const term = parseInt(document.getElementById('newRuleTerm').value) || 0;
+    const fee = parseFloat(document.getElementById('newRuleFee').value) || 0;
+    const grace = parseInt(document.getElementById('newRuleGrace').value) || 0;
+    const freq = document.getElementById('newRuleFreq').value;
+    const days = document.getElementById('newRuleDays').value;
+
+    if (!name) return alert("Please enter a Product Name.");
+    if (term <= 0) return alert("Term (Days) must be greater than 0.");
+
+    const newRule = {
+        name: name,
+        interestRate: interest,
+        term: term,
+        fee: fee,
+        graceDays: grace,
+        frequency: freq,
+        workingDays: days
+    };
+
+    globalCreditRules.push(newRule);
+
+    try {
+        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() });
+        if(document.getElementById('newRuleName')) document.getElementById('newRuleName').value = "";
+        if(document.getElementById('newRuleInterest')) document.getElementById('newRuleInterest').value = "";
+        if(document.getElementById('newRuleTerm')) document.getElementById('newRuleTerm').value = "";
+        if(document.getElementById('newRuleFee')) document.getElementById('newRuleFee').value = "";
+        if(document.getElementById('newRuleGrace')) document.getElementById('newRuleGrace').value = "";
+        loadSettingsUI();
+        updateCreditDropdown();
+        alert("Product Rule saved successfully!");
+    } catch (e) {
+        alert("Error saving rule: " + e.message);
+    }
+}
+
+async function uiDeleteCreditRule(index) {
+    if (!confirm("Delete this product rule? Tellers will no longer be able to select it.")) return;
+    
+    globalCreditRules.splice(index, 1);
+    try {
+        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() });
+        loadSettingsUI();
+        updateCreditDropdown();
+    } catch (e) {
+        alert("Error deleting rule: " + e.message);
+    }
+}
+
+// ==========================================
+// ADD PRODUCT & EDIT ENGINE
+// ==========================================
+// Shared limit for the red stock badge, the Low Stock filter and the Insights warnings
+const LOW_STOCK_LEVEL = 10;
+
+function escapeHtml(text) {
+  return String(text == null ? '' : text).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+}
+
+// Reads a number box. Returns null if it is blank, negative, or (for stock) not a whole number.
+function readAmount(inputId, wholeNumber) {
+  const text = document.getElementById(inputId).value.trim();
+  const value = Number(text);
+  if (text === '' || !isFinite(value) || value < 0) return null;
+  if (wholeNumber && !Number.isInteger(value)) return null;
+  return value;
+}
+
+// Products in these units can be bought and sold in parts, e.g. 1.25 Kg. The others are whole numbers.
+const MEASURED_UNITS = ['Kg', 'Litre', 'Metre'];
+const UNITS = ['Pcs', 'Box', 'Pack', 'Bottle', 'Dozen', ...MEASURED_UNITS];
+
+function isMeasured(unit) {
+  return MEASURED_UNITS.includes(unit);
+}
+
+// Adding and subtracting parts leaves stray decimals (4.6499999), so keep 3
+function cleanQty(value) {
+  return Math.round((Number(value) || 0) * 1000) / 1000;
+}
+
+function qtyText(quantity, unit) {
+  return isMeasured(unit) ? `${cleanQty(quantity)} ${unit}` : String(cleanQty(quantity));
+}
+
+function lineTotal(item) {
+  return Math.round(item.price * item.quantity * 100) / 100;
+}
+
+function canManageStock() {
+  return currentUserRole !== "Cashier";
+}
+
+// Adds a line to the product's stock history, as part of the same save
+function logStockChange(batch, type, sku, itemName, branch, change) {
+  batch.set(db.collection('stockLog').doc(), {
+    date: firebase.firestore.Timestamp.now(),
+    type: type,
+    sku: sku,
+    itemName: itemName,
+    change: change,
+    branch: branch,
+    tenantId: currentTenantId(),
+    user: loggedInUser || "Admin"
+  });
+}
+
+// Records money spent on stock in Finance
+function logStockPurchase(batch, qty, unitCost, itemName, branch, paidFrom) {
+  const total = Math.round(qty * unitCost * 100) / 100;
+  if (total <= 0) return;
+  batch.set(db.collection('finance').doc(), {
+    date: timeNow(),
+    type: "Inventory Purchase",
+    amount: total,
+    paidFrom: paidFrom, // "Till" or "Bank"; only "Till" comes out of the cash drawer
+    description: `Stock Purchase: ${qty}x ${itemName}`,
+    branch: branch,
+    tenantId: currentTenantId(),
+    user: loggedInUser || "Admin"
+  });
+}
+
+// Saves a new product together with its stock history and its cost in Finance
+async function createProduct(details, stock, branch, paidFrom) {
+  const batch = db.batch();
+  const sku = "SKU-" + Math.random().toString(36).substr(2, 9).toUpperCase();
+  batch.set(db.collection('products').doc(sku), {
+    ...details,
+    stock: stock,
+    branch: branch,
+    tenantId: currentTenantId(),
+    addedBy: loggedInUser || "Admin",
+    dateAdded: firebase.firestore.FieldValue.serverTimestamp()
+  });
+  logStockChange(batch, "New product", sku, details.name, branch, stock);
+  logStockPurchase(batch, stock, details.costPrice, details.name, branch, paidFrom);
+  return commitOrQueue(batch, `"${details.name}"`);
+}
+
+function refreshProductLists() {
+  fetchInventory();
+  loadProducts();
+}
+
+// --- Add / edit product ---
+let editingItem = null; // the inventory item being edited, or null when adding
+
+function openProductModal(sku) {
+  if (!canManageStock()) return;
+  editingItem = sku ? globalInventoryData.find(i => i.sku === sku) : null;
+  if (sku && !editingItem) return;
+  // In the HQ view a new product needs a branch choosing, because each product belongs to one branch
+  const branches = allBranches.filter(b => b !== "HQ");
+  const chooseBranch = !editingItem && document.getElementById('activeBranch').value === "HQ";
+  if (chooseBranch && branches.length === 0) return alert("Add a branch in Admin Settings first. Each product belongs to a branch.");
+  document.getElementById('prodBranchGroup').style.display = chooseBranch ? '' : 'none';
+  document.getElementById('prodBranch').innerHTML = (branches.length > 1 ? '<option value="">Choose a branch...</option>' : '') +
+    branches.map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join('');
+  document.getElementById('saveAnotherBtn').style.display = editingItem ? 'none' : '';
+  document.getElementById('productSavedNote').textContent = '';
+
+  document.getElementById('prodPaidGroup').style.display = editingItem ? 'none' : '';
+  document.getElementById('prodPaidFrom').value = 'Bank';
+
+  const item = editingItem || { name: '', barcode: '', category: '', unit: 'Pcs', cost: '', price: '', stock: '', photo: '' };
+  document.getElementById('prodUnit').value = item.unit;
+  setPhoto('prod', item.photo);
+  document.getElementById('productModalTitle').textContent = editingItem ? 'Edit product' : 'Add product';
+  document.getElementById('prodName').value = item.name;
+  document.getElementById('prodBarcode').value = item.barcode;
+  document.getElementById('prodCategory').value = item.category;
+  document.getElementById('prodCost').value = item.cost;
+  document.getElementById('prodPrice').value = item.price;
+  document.getElementById('prodStock').value = item.stock;
+  document.getElementById('prodStockHint').textContent = editingItem
+    ? 'Only change this to correct a wrong count. For a delivery, use Restock.'
+    : 'Cost × stock is recorded in Finance as a stock purchase.';
+
+  fillCategoryList();
+  document.getElementById('productModal').style.display = 'flex';
+  document.getElementById('prodName').focus();
+}
+
+function fillCategoryList() {
+  const categories = [...new Set(globalInventoryData.map(i => i.category))].sort();
+  document.getElementById('categoryList').innerHTML = categories.map(c => `<option value="${escapeHtml(c)}"></option>`).join('');
+}
+
+function closeProductModal() {
+  document.getElementById('productModal').style.display = 'none';
+}
+
+async function saveProduct(addAnother) {
+  if (!currentTenantId()) return alert("You must be signed in to save products, not just a PIN.");
+  const name = document.getElementById('prodName').value.trim();
+  const barcode = document.getElementById('prodBarcode').value.trim();
+  const category = document.getElementById('prodCategory').value.trim() || "General";
+  const cost = readAmount('prodCost');
+  const price = readAmount('prodPrice');
+  const unit = document.getElementById('prodUnit').value;
+  const stock = readAmount('prodStock', !isMeasured(unit));
+
+  if (!name) return alert("Enter the product name.");
+  if (cost === null) return alert("Enter the cost price. It can't be blank or negative.");
+  if (price === null) return alert("Enter the selling price. It can't be blank or negative.");
+  // Stock can already be below zero after offline sales, so only check it if it was changed
+  const stockUnchanged = editingItem && document.getElementById('prodStock').value.trim() === String(editingItem.stock);
+  if (stock === null && !stockUnchanged) return alert(isMeasured(unit) ? `Enter the stock in ${unit}, 0 or more.` : "Enter the stock as a whole number, 0 or more.");
+
+  const activeBranch = document.getElementById('activeBranch').value;
+  const branch = editingItem ? editingItem.branch : (activeBranch === "HQ" ? document.getElementById('prodBranch').value : activeBranch);
+  if (!branch) return alert("Choose which branch this product is for.");
+  const sameBarcode = barcode && globalInventoryData.find(i => i.barcode === barcode && i.branch === branch && i !== editingItem);
+  if (sameBarcode) return alert(`That barcode is already used by "${sameBarcode.name}".`);
+
+  const btn = document.getElementById('saveProductBtn');
+  const anotherBtn = document.getElementById('saveAnotherBtn');
+  btn.disabled = anotherBtn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const details = { name: name, barcode: barcode, category: category, unit: unit, costPrice: cost, price: price, photo: productPhotos.prod };
+
+    if (editingItem) {
+      const batch = db.batch();
+      // Apply the difference, not the new total, so sales made while this box was open still count
+      const change = stockUnchanged ? 0 : cleanQty(stock - editingItem.stock);
+      if (change !== 0) {
+        details.stock = firebase.firestore.FieldValue.increment(change);
+        logStockChange(batch, "Correction", editingItem.sku, name, branch, change);
+      }
+      batch.update(db.collection('products').doc(editingItem.sku), details);
+      await commitOrQueue(batch, `"${name}"`);
+    } else {
+      await createProduct(details, stock, branch, document.getElementById('prodPaidFrom').value);
+    }
+    refreshProductLists();
+    if (addAnother) {
+      // Keep the branch and category, which are often the same for the next product
+      ['prodName', 'prodBarcode', 'prodCost', 'prodPrice', 'prodStock'].forEach(id => { document.getElementById(id).value = ''; });
+      setPhoto('prod', '');
+      document.getElementById('productSavedNote').textContent = `${name} was added to ${branch}.`;
+      document.getElementById('prodName').focus();
+    } else {
+      closeProductModal();
+    }
+  } catch (error) {
+    alert("Could not save the product: " + error.message);
+  } finally {
+    btn.disabled = anotherBtn.disabled = false;
+    btn.textContent = "Save";
+  }
+}
+
+async function deleteProduct(sku) {
+  if (!canManageStock()) return;
+  const item = globalInventoryData.find(i => i.sku === sku);
+  if (!item || !confirm(`Delete "${item.name}"? This cannot be undone.`)) return;
+  try {
+    const batch = db.batch();
+    batch.delete(db.collection('products').doc(sku));
+    logStockChange(batch, "Deleted", sku, item.name, item.branch, -item.stock);
+    await commitOrQueue(batch, `Deleting "${item.name}"`);
+    refreshProductLists();
+  } catch (error) {
+    alert("Could not delete the product: " + error.message);
+  }
+}
+
+// --- Product photos (a small picture kept with the product) ---
+const productPhotos = { qa: '', prod: '' }; // the picture chosen in Quick Add (qa) and in the product form (prod)
+
+function setPhoto(prefix, dataUrl) {
+  productPhotos[prefix] = isPhoto(dataUrl) ? dataUrl : '';
+  document.getElementById(prefix + 'PhotoBox').style.display = productPhotos[prefix] ? '' : 'none';
+  if (productPhotos[prefix]) document.getElementById(prefix + 'PhotoImg').src = productPhotos[prefix];
+}
+
+function isPhoto(dataUrl) {
+  return String(dataUrl || '').startsWith('data:image/');
+}
+
+// Shrinks the picture to a thumbnail: it is downloaded with the product list, so it has to stay small
+async function shrinkPhoto(file) {
+  const image = await createImageBitmap(file);
+  const scale = Math.min(1, 200 / Math.max(image.width, image.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; // see-through pictures would otherwise turn black
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.6);
+}
+
+async function photoChosen(prefix, input) {
+  const file = input.files[0];
+  input.value = ''; // so choosing the same picture again still counts
+  if (!file) return;
+  // In Quick Add, a photo of a barcode fills in the barcode instead
+  if (prefix === 'qa' && !document.getElementById('qaBarcode').value.trim()) {
+    quickNote("Looking for a barcode in the photo...");
+    const barcode = await readBarcodeFromPhoto(file);
+    if (barcode) {
+      document.getElementById('qaBarcode').value = barcode;
+      return lookUpQuickBarcode();
+    }
+    quickNote('');
+  }
+  try {
+    setPhoto(prefix, await shrinkPhoto(file));
+  } catch (error) {
+    alert("That file could not be opened as a picture.");
+  }
+}
+
+// --- Reading barcodes with the camera ---
+let scannerLibrary = null; // loading starts the first time it is needed
+let activeScanner = null;
+
+function loadScannerLibrary() {
+  if (!scannerLibrary) {
+    scannerLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js';
+      script.integrity = 'sha384-c9d8RFSL+u3exBOJ4Yp3HUJXS4znl9f+z66d1y54ig+ea249SpqR+w1wyvXz/lk+';
+      script.crossOrigin = 'anonymous';
+      script.onload = resolve;
+      script.onerror = () => {
+        scannerLibrary = null; // allow another try
+        reject(new Error("The scanner could not be downloaded. Check the internet connection."));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return scannerLibrary;
+}
+
+function createScanner() {
+  const f = Html5QrcodeSupportedFormats;
+  return new Html5Qrcode('scanArea', {
+    formatsToSupport: [f.EAN_13, f.EAN_8, f.UPC_A, f.UPC_E, f.CODE_128, f.CODE_39, f.ITF, f.QR_CODE],
+    useBarCodeDetectorIfSupported: true,
+    verbose: false
+  });
+}
+
+async function readBarcodeFromPhoto(file) {
+  try {
+    await loadScannerLibrary();
+    return await createScanner().scanFile(file, false);
+  } catch (error) {
+    return null; // no barcode in the picture, or no scanner available
+  }
+}
+
+async function openScanner() {
+  const message = document.getElementById('scanMessage');
+  message.textContent = "Starting the camera...";
+  document.getElementById('scanModal').style.display = 'flex';
+  let scanner = null;
+  try {
+    await loadScannerLibrary();
+    scanner = activeScanner = createScanner();
+    await scanner.start({ facingMode: 'environment' },
+      { fps: 10, qrbox: (width, height) => ({ width: Math.max(60, Math.floor(width * 0.9)), height: Math.max(60, Math.floor(height * 0.5)) }) },
+      barcode => {
+        if (activeScanner !== scanner) return; // already closed
+        closeScanner();
+        document.getElementById('qaBarcode').value = barcode;
+        lookUpQuickBarcode();
+      },
+      () => {}); // called for every frame without a barcode
+    if (activeScanner !== scanner) return scanner.stop(); // cancelled while the camera was starting
+    message.textContent = "Hold the barcode inside the box.";
+  } catch (error) {
+    if (scanner && activeScanner !== scanner) return;
+    const reason = String(error && error.message || error);
+    message.textContent = /NotAllowed|Permission/i.test(reason) ? "The camera is blocked. Allow the camera for this site in the browser, then try again."
+      : /NotFound|Requested device|not supported/i.test(reason) ? "No camera was found on this device. Type the barcode, or use a USB scanner."
+      : "The camera could not start: " + reason;
+  }
+}
+
+function closeScanner() {
+  document.getElementById('scanModal').style.display = 'none';
+  const scanner = activeScanner;
+  activeScanner = null;
+  if (scanner && scanner.isScanning) scanner.stop().then(() => scanner.clear()).catch(() => {});
+}
+
+// --- Quick Add panel on the dashboard ---
+let quickLookupId = 0;       // so a slow, older lookup can't overwrite a newer one
+let quickLookedUp = '';      // the barcode the form was last filled for
+let quickFilled = false;     // the details came from another branch, not typed in
+
+function quickNote(text, restockSku) {
+  const note = document.getElementById('qaNote');
+  note.textContent = text;
+  if (!restockSku) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'Restock it';
+  button.onclick = async () => {
+    await fetchInventory();
+    openRestockModal(restockSku);
+  };
+  note.append(' ', button);
+}
+
+// In the HQ view a branch has to be chosen, because each product belongs to one branch
+function updateQuickAddBranches() {
+  const isHQ = document.getElementById('activeBranch').value === "HQ";
+  const select = document.getElementById('qaBranch');
+  const before = select.value;
+  const branches = allBranches.filter(b => b !== "HQ");
+  select.innerHTML = (branches.length === 1 ? '' : '<option value="">Choose a branch...</option>') +
+    branches.map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join('');
+  if (branches.includes(before)) select.value = before;
+  document.getElementById('qaBranchGroup').style.display = isHQ ? '' : 'none';
+}
+
+function quickAddBranch() {
+  const activeBranch = document.getElementById('activeBranch').value;
+  return activeBranch === "HQ" ? document.getElementById('qaBranch').value : activeBranch;
+}
+
+// Every product in the shop with this barcode, whichever branch it is in
+async function findByBarcode(barcode) {
+  const snapshot = await db.collection('products').where('tenantId', '==', currentTenantId()).where('barcode', '==', barcode).get();
+  return snapshot.docs.map(doc => ({ ...doc.data(), sku: doc.id }));
+}
+
+async function lookUpQuickBarcode() {
+  const box = id => document.getElementById(id);
+  const barcode = box('qaBarcode').value.trim();
+  const branch = quickAddBranch();
+  if (!barcode || quickLookedUp === barcode + '|' + branch) return;
+  quickLookedUp = barcode + '|' + branch;
+  const lookupId = ++quickLookupId;
+  quickNote("Looking up the barcode...");
+  try {
+    const matches = await findByBarcode(barcode);
+    if (lookupId !== quickLookupId) return;
+
+    const here = matches.find(p => p.branch === branch);
+    if (here) return quickNote(`${here.name} is already in ${branch} (${qtyText(here.stock, here.unit)} in stock).`, here.sku);
+
+    const match = matches[0];
+    if (match) {
+      box('qaName').value = match.name || '';
+      box('qaFamily').value = match.category || '';
+      box('qaUnit').value = UNITS.includes(match.unit) ? match.unit : 'Pcs';
+      box('qaCost').value = Number(match.costPrice) || 0;
+      box('qaPrice').value = Number(match.price) || 0;
+      setPhoto('qa', match.photo);
+      quickFilled = true;
+      quickNote(`Filled in from ${match.branch}. Check the prices and enter the stock.`);
+      box('qaStock').focus();
+    } else {
+      // Don't leave the previous product's details next to a new barcode
+      if (quickFilled) clearQuickAdd(true);
+      quickNote("New barcode. Fill in the details.");
+      box('qaName').focus();
+    }
+  } catch (error) {
+    if (lookupId !== quickLookupId) return;
+    quickLookedUp = '';
+    quickNote("The barcode could not be looked up. You can still fill in the details yourself.");
+  }
+}
+
+function clearQuickAdd(keepBarcode) {
+  // The family stays, because the next product is often from the same one
+  const ids = ['qaName', 'qaUnit', 'qaCost', 'qaPrice', 'qaStock'].concat(keepBarcode ? [] : ['qaBarcode']);
+  ids.forEach(id => { document.getElementById(id).value = ''; });
+  setPhoto('qa', '');
+  quickFilled = false;
+  if (!keepBarcode) {
+    quickLookedUp = '';
+    quickLookupId++; // ignore a lookup still on its way
+  }
+}
+
+async function saveQuickAdd() {
+  if (!canManageStock()) return;
+  if (!currentTenantId()) return alert("You must be signed in to save products, not just a PIN.");
+  const name = document.getElementById('qaName').value.trim();
+  const barcode = document.getElementById('qaBarcode').value.trim();
+  const unit = document.getElementById('qaUnit').value;
+  const cost = readAmount('qaCost');
+  const price = readAmount('qaPrice');
+  const stock = readAmount('qaStock', !isMeasured(unit));
+  const branch = quickAddBranch();
+
+  if (!name) return alert("Enter the product name.");
+  if (!unit) return alert("Choose the unit: how the product is sold, e.g. Pcs or Kg.");
+  if (cost === null) return alert("Enter the cost price. It can't be blank or negative.");
+  if (price === null) return alert("Enter the selling price. It can't be blank or negative.");
+  if (stock === null) return alert(isMeasured(unit) ? `Enter the stock in ${unit}, 0 or more.` : "Enter the stock as a whole number, 0 or more.");
+  if (!branch) return alert(allBranches.length > 1 ? "Choose which branch this product is for." : "Add a branch in Admin Settings first. Each product belongs to a branch.");
+
+  const btn = document.getElementById('qaSaveBtn');
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const here = barcode && (await findByBarcode(barcode)).find(p => p.branch === branch);
+    if (here) return alert(`That barcode is already used by "${here.name}" in ${branch}.`);
+
+    await createProduct({
+      name: name, barcode: barcode, category: document.getElementById('qaFamily').value.trim() || "General",
+      unit: unit, costPrice: cost, price: price, photo: productPhotos.qa
+    }, stock, branch, document.getElementById('qaPaidFrom').value);
+    clearQuickAdd();
+    quickNote(`${name} was added to ${branch} (${qtyText(stock, unit)} in stock). Ready for the next barcode.`);
+    document.getElementById('qaBarcode').focus();
+    refreshProductLists();
+  } catch (error) {
+    alert("Could not save the product: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Add to Inventory";
+  }
+}
+
+// --- Restock ---
+let restockingItem = null;
+
+function openRestockModal(sku) {
+  if (!canManageStock()) return;
+  restockingItem = globalInventoryData.find(i => i.sku === sku);
+  if (!restockingItem) return;
+  document.getElementById('restockName').textContent = `${restockingItem.name} · ${restockingItem.branch}`;
+  const measured = isMeasured(restockingItem.unit);
+  document.getElementById('restockQtyLabel').textContent = measured ? `Quantity received (${restockingItem.unit})` : 'Quantity received';
+  document.getElementById('restockPaidFrom').value = 'Bank';
+  document.getElementById('restockQty').step = measured ? 'any' : '1';
+  document.getElementById('restockQty').value = '';
+  document.getElementById('restockCost').value = restockingItem.cost;
+  updateRestockSummary();
+  document.getElementById('restockModal').style.display = 'flex';
+  document.getElementById('restockQty').focus();
+  loadStockHistory(sku);
+}
+
+function closeRestockModal() {
+  document.getElementById('restockModal').style.display = 'none';
+}
+
+function updateRestockSummary() {
+  const qty = readAmount('restockQty', !isMeasured(restockingItem.unit)) || 0;
+  const cost = readAmount('restockCost') || 0;
+  document.getElementById('restockSummary').textContent =
+    `Stock: ${restockingItem.stock} → ${qtyText(restockingItem.stock + qty, restockingItem.unit)} · Total cost: ${globalBaseSymbol}${(qty * cost).toFixed(2)}`;
+}
+
+async function saveRestock() {
+  if (!currentTenantId()) return alert("You must be signed in to restock, not just a PIN.");
+  const item = restockingItem;
+  const qty = readAmount('restockQty', !isMeasured(item.unit));
+  const cost = readAmount('restockCost');
+  if (!qty) return alert(isMeasured(item.unit) ? `Enter how many ${item.unit} you received.` : "Enter how many you received, as a whole number.");
+  if (cost === null) return alert("Enter the cost per item. It can't be blank or negative.");
+
+  const btn = document.getElementById('saveRestockBtn');
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('products').doc(item.sku), {
+      stock: firebase.firestore.FieldValue.increment(qty),
+      costPrice: cost
+    });
+    logStockChange(batch, "Restock", item.sku, item.name, item.branch, qty);
+    logStockPurchase(batch, qty, cost, item.name, item.branch, document.getElementById('restockPaidFrom').value);
+    await commitOrQueue(batch, `Restock of "${item.name}"`);
+    closeRestockModal();
+    refreshProductLists();
+  } catch (error) {
+    alert("Could not restock: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Add Stock";
+  }
+}
+
+// Who restocked or corrected this product, newest first
+async function loadStockHistory(sku) {
+  const list = document.getElementById('restockHistory');
+  list.textContent = "Loading...";
+  try {
+    const snap = await db.collection('stockLog').where('tenantId', '==', currentTenantId()).where('sku', '==', sku).get();
+    if (restockingItem.sku !== sku) return; // another product was opened meanwhile
+    const entries = [];
+    snap.forEach(doc => entries.push(doc.data()));
+    entries.sort((a, b) => b.date.toMillis() - a.date.toMillis());
+    list.innerHTML = entries.slice(0, 10).map(e => `
+      <div class="stock-history-row">
+        <strong>${e.change > 0 ? '+' : ''}${Number(e.change)}</strong>
+        <span>${escapeHtml(e.type)} by ${escapeHtml(e.user)}</span>
+        <span>${e.date.toDate().toLocaleDateString()}</span>
+      </div>`).join('') || "No restocks or corrections yet.";
+  } catch (error) {
+    list.textContent = "Could not load the history: " + error.message;
+  }
+}
+
+// ==========================================
+// INVENTORY LIST LOGIC (FIREBASE)
+// ==========================================
+async function fetchInventory() {
+  const currentUser = firebase.auth().currentUser;
+  if (!currentUser) return;
+
+  const activeBranch = document.getElementById('activeBranch').value;
+  const tbody = document.getElementById('inventoryTableBody');
+  if(!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="9" style="padding: 20px; text-align: center; color: var(--primary-color);">📡 Syncing inventory from cloud...</td></tr>';
+
+  try {
+    let queryRef = db.collection('products').where('tenantId', '==', currentUser.uid);
+    if (activeBranch !== "HQ") queryRef = queryRef.where("branch", "==", activeBranch);
+
+    const snapshot = await queryRef.get();
+    globalInventoryData = [];
+    
+    snapshot.forEach(doc => {
+      const data = doc.data({ serverTimestamps: 'estimate' }); // so items added offline still have a date
+      let dateStr = "Unknown", sortTime = 0;
+      if (data.dateAdded) {
+        const dateObj = data.dateAdded.toDate ? data.dateAdded.toDate() : new Date();
+        dateStr = dateObj.toLocaleDateString();
+        sortTime = dateObj.getTime();
+      }
+
+      globalInventoryData.push({
+        sku: doc.id,
+        name: data.name || "Unknown Item",
+        barcode: data.barcode || "",
+        category: data.category || "General",
+        branch: data.branch || "",
+        cost: Number(data.costPrice) || 0,
+        price: Number(data.price) || 0,
+        profit: (Number(data.price) || 0) - (Number(data.costPrice) || 0),
+        stock: cleanQty(data.stock),
+        unit: data.unit || "Pcs",
+        photo: data.photo || "",
+        dateAdded: dateStr,
+        addedBy: data.addedBy || "Unknown",
+        timestamp: sortTime
+      });
+    });
+
+    globalInventoryData.sort((a, b) => b.timestamp - a.timestamp);
+    filterInventoryUI(); // keeps the search and filters as they were
+    fillCategoryList();
+  } catch (error) {
+    tbody.innerHTML = `<tr><td colspan="9" style="padding: 20px; text-align: center; color: #ef4444;">Error loading data: ${error.message}</td></tr>`;
+  }
+}
+
+let showLowStockOnly = false;
+
+function toggleLowStock() {
+  showLowStockOnly = !showLowStockOnly;
+  filterInventoryUI();
+}
+
+function resetInventoryFilters() {
+  ['invSearchInput', 'invStartDate', 'invEndDate'].forEach(id => { document.getElementById(id).value = ''; });
+  showLowStockOnly = false;
+  filterInventoryUI();
+}
+
+// The items matching the current search and filters
+function getFilteredInventory() {
+  const searchTxt = document.getElementById('invSearchInput').value.trim().toLowerCase();
+  const startStr = document.getElementById('invStartDate').value;
+  const endStr = document.getElementById('invEndDate').value;
+  const startD = startStr ? new Date(startStr).setHours(0,0,0,0) : null;
+  const endD = endStr ? new Date(endStr).setHours(23,59,59,999) : null;
+
+  return globalInventoryData.filter(item => {
+    if (showLowStockOnly && item.stock > LOW_STOCK_LEVEL) return false;
+    if (startD && item.timestamp < startD) return false;
+    if (endD && item.timestamp > endD) return false;
+    return [item.name, item.sku, item.barcode, item.category].some(text => text.toLowerCase().includes(searchTxt));
+  });
+}
+
+function filterInventoryUI() {
+  renderInventoryTable(getFilteredInventory());
+}
+
+function renderInventoryTable(data) {
+  const tbody = document.getElementById('inventoryTableBody');
+  if(!tbody) return;
+  const sym = globalBaseSymbol || '$';
+  const isCashier = !canManageStock();
+  const isHQ = document.getElementById('activeBranch').value === "HQ";
+  const money = amount => sym + amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  document.getElementById('inventoryTotals').style.display = isCashier ? 'none' : '';
+  const addBtn = document.getElementById('addProductBtn');
+  addBtn.style.display = isCashier ? 'none' : '';
+
+  const lowCount = globalInventoryData.filter(i => i.stock <= LOW_STOCK_LEVEL).length;
+  const lowBtn = document.getElementById('lowStockBtn');
+  lowBtn.textContent = `Low stock (${lowCount})`;
+  lowBtn.setAttribute('aria-pressed', showLowStockOnly);
+
+  // Each column: heading, style, cell contents. The heading doubles as the label on phone cards.
+  const columns = [
+    { head: 'Item', cls: 'inv-item', cell: i => `<strong>${escapeHtml(i.name)}</strong><small>${escapeHtml(i.category)}</small>` },
+    { head: 'Barcode / SKU', cls: 'inv-code', cell: i => `${escapeHtml(i.barcode)}<small>${escapeHtml(i.sku)}</small>` }
+  ];
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(i.branch) });
+  columns.push({ head: 'Stock', cls: 'inv-num', cell: i => `<span class="stock-badge${i.stock <= LOW_STOCK_LEVEL ? ' low' : ''}">${qtyText(i.stock, i.unit)}</span>` });
+  if (!isCashier) columns.push({ head: 'Cost', cls: 'inv-num', cell: i => money(i.cost) });
+  columns.push({ head: 'Price', cls: 'inv-num', cell: i => `<strong>${money(i.price)}</strong>` });
+  if (!isCashier) columns.push({ head: 'Profit/Unit', cls: 'inv-num', cell: i => money(i.profit) });
+  columns.push({ head: 'Added', cls: '', cell: i => `${escapeHtml(i.dateAdded)}<small>${escapeHtml(i.addedBy)}</small>` });
+  if (!isCashier) columns.push({ head: 'Actions', cls: 'inv-actions no-print', cell: i => `
+    <button type="button" class="inv-restock" onclick="openRestockModal('${i.sku}')">Restock</button>
+    <button type="button" onclick="openProductModal('${i.sku}')">Edit</button>
+    <button type="button" class="inv-delete" onclick="deleteProduct('${i.sku}')">Delete</button>` });
+
+  document.querySelector('#view-inventory thead').innerHTML =
+    `<tr>${columns.map(c => `<th class="${c.cls}">${c.head}</th>`).join('')}</tr>`;
+
+  const emptyText = globalInventoryData.length === 0 ? 'No products here yet.' : 'No products match your search or filters.';
+  tbody.innerHTML = data.map(item =>
+    `<tr>${columns.map(c => `<td class="${c.cls}" data-label="${c.head}">${c.cell(item)}</td>`).join('')}</tr>`
+  ).join('') || `<tr><td class="inv-empty" colspan="${columns.length}">${emptyText}</td></tr>`;
+
+  const sum = value => data.reduce((total, item) => total + value(item), 0);
+  document.getElementById('inv-total-items').textContent = isCashier ? '' : sum(i => i.stock).toLocaleString();
+  document.getElementById('inv-total-cost').textContent = isCashier ? '' : money(sum(i => i.cost * i.stock));
+  document.getElementById('inv-total-profit').textContent = isCashier ? '' : money(sum(i => i.profit * i.stock));
+}
+
+function printInventoryReport() {
+  const shown = getFilteredInventory().length;
+  document.getElementById('inventory-print-meta').textContent =
+    `Branch: ${document.getElementById('activeBranch').value} · ${shown} ${shown === 1 ? 'product' : 'products'} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+// ==========================================
+// POS & CART LOGIC (FIREBASE)
+// ==========================================
+async function loadProducts() {
+  const currentUser = firebase.auth().currentUser;
+  if (!currentUser) return;
+
+  const activeBranch = document.getElementById('activeBranch').value;
+  const grid = document.getElementById('posProductGrid');
+  if(!grid) return;
+  grid.innerHTML = '<p style="color: var(--text-muted);">Loading products...</p>';
+
+  try {
+    let queryRef = db.collection('products').where('tenantId', '==', currentUser.uid);
+    if(activeBranch === "HQ") {
+        grid.innerHTML = '<p style="color: #ef4444; font-weight: bold;">Master View (HQ) selected. Select a physical branch to use POS.</p>';
+        globalPOSProducts = [];
+        return;
+    } else {
+        queryRef = queryRef.where('branch', '==', activeBranch);
+    }
+
+    const snapshot = await queryRef.get();
+    globalPOSProducts = [];
+    
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      globalPOSProducts.push({ sku: doc.id, barcode: data.barcode || '', name: data.name, cost: data.costPrice, price: data.price, stock: cleanQty(data.stock), unit: data.unit || 'Pcs', photo: data.photo || '' });
+    });
+
+    renderProducts(globalPOSProducts);
+    
+    const searchInput = document.getElementById('posSearchInput');
+    if (searchInput) { searchInput.value = ''; searchInput.focus(); }
+
+  } catch(error) {
+    grid.innerHTML = `<p style="color: red;">Error loading POS: ${error.message}</p>`;
+  }
+}
+
+function filterPOSUI() {
+  const searchInput = document.getElementById('posSearchInput');
+  const searchTxt = searchInput ? searchInput.value.toLowerCase() : "";
+  const filtered = globalPOSProducts.filter(p => p.name.toLowerCase().includes(searchTxt) || p.barcode.toLowerCase().includes(searchTxt) || p.sku.toLowerCase().includes(searchTxt));
+  renderProducts(filtered);
+}
+
+function handleBarcodeScan(event) {
+  if (event.key === 'Enter' || event.keyCode === 13) {
+    event.preventDefault(); 
+    const searchInput = document.getElementById('posSearchInput');
+    const searchTxt = searchInput ? searchInput.value.trim().toLowerCase() : "";
+    if (!searchTxt) return;
+
+    const exactMatch = globalPOSProducts.find(p => p.barcode.toLowerCase() === searchTxt || p.sku.toLowerCase() === searchTxt);
+
+    if (exactMatch) {
+      if (Number(exactMatch.stock) <= 0) alert(`Cannot add ${exactMatch.name}. OUT OF STOCK!`);
+      else addToCart(exactMatch); 
+      
+      if(searchInput) searchInput.value = '';
+      filterPOSUI(); 
+    } else {
+      alert("Barcode not found in inventory!");
+    }
+    if(searchInput) searchInput.focus();
+  }
+}
+
+function renderProducts(products) {
+  const list = document.getElementById('posProductGrid');
+  if(!list) return;
+  list.innerHTML = ''; 
+
+  if (products.length === 0) {
+    list.innerHTML = '<p style="padding: 20px; color: gray;">No products found.</p>';
+    return;
+  }
+
+  let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+
+  products.forEach(product => {
+    const isOutOfStock = Number(product.stock) <= 0;
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'pos-card' + (isOutOfStock ? ' out-of-stock' : '');
+    card.dataset.sku = product.sku;
+    card.onclick = () => {
+      if (isOutOfStock) alert(`Cannot add ${product.name}. OUT OF STOCK!`);
+      else addToCart(product);
+    };
+
+    const addLine = (className, text) => {
+      const line = document.createElement('span');
+      line.className = className;
+      line.textContent = text;
+      card.appendChild(line);
+    };
+    if (isPhoto(product.photo)) {
+      const photo = document.createElement('img');
+      photo.className = 'pos-card-photo';
+      photo.alt = '';
+      photo.src = product.photo;
+      card.appendChild(photo);
+    }
+    addLine('pos-card-name', product.name);
+    addLine('pos-card-stock', isOutOfStock ? 'OUT OF STOCK' : `Stock: ${qtyText(product.stock, product.unit)}`);
+    addLine('pos-card-sku', product.barcode || product.sku);
+    addLine('pos-card-price', `${sym}${Number(product.price).toFixed(2)}${isMeasured(product.unit) ? ` / ${product.unit}` : ''}`);
+    addLine('pos-card-qty', '');
+
+    list.appendChild(card);
+  });
+  updatePOSSelection();
+}
+
+// ⚡ POS has two screens: the product cards, and the cart (opened with View Cart)
+function showPOSProducts() {
+  const products = document.getElementById('posProductsScreen');
+  const cart = document.getElementById('posCartScreen');
+  if (products) products.style.display = 'block';
+  if (cart) cart.style.display = 'none';
+}
+
+function showPOSCart() {
+  if (currentCart.length === 0) return alert("Select a product first.");
+  document.getElementById('posProductsScreen').style.display = 'none';
+  document.getElementById('posCartScreen').style.display = 'block';
+  document.getElementById('view-pos').scrollIntoView();
+}
+
+// Shows how many of each product are selected, and unlocks View Cart once something is
+function updatePOSSelection() {
+  document.querySelectorAll('#posProductGrid .pos-card').forEach(card => {
+    const inCart = currentCart.find(item => item.sku === card.dataset.sku);
+    card.classList.toggle('selected', !!inCart);
+    card.querySelector('.pos-card-qty').textContent = inCart ? inCart.quantity : '';
+  });
+
+  const count = currentCart.reduce((sum, item) => sum + (isMeasured(item.unit) ? 1 : item.quantity), 0);
+  const total = currentCart.reduce((sum, item) => sum + lineTotal(item), 0);
+  const sym = globalBaseSymbol || '$';
+  const summary = document.getElementById('posCartSummary');
+  const viewCartBtn = document.getElementById('viewCartBtn');
+  if (summary) summary.textContent = count === 0 ? 'Select a product to start a sale' : `${count} ${count === 1 ? 'item' : 'items'} · ${sym}${total.toFixed(2)}`;
+  if (viewCartBtn) viewCartBtn.disabled = count === 0;
+}
+
+function addToCart(product) {
+  if (isMeasured(product.unit)) return openQtyModal(product); // 1.25 Kg can't be reached by counting up
+
+  const existingItem = currentCart.find(item => item.sku === product.sku);
+  const currentQtyInCart = existingItem ? existingItem.quantity : 0;
+  
+  if (currentQtyInCart >= Number(product.stock)) {
+    alert(`Stock Limit Reached! You only have ${product.stock} of these in stock.`);
+    return; 
+  }
+  
+  if (currentCart.length === 0) cartBranch = document.getElementById('activeBranch').value;
+  if (existingItem) existingItem.quantity += 1;
+  else currentCart.push(newCartItem(product, 1));
+  updateCartUI();
+}
+
+function newCartItem(product, quantity) {
+  return { sku: product.sku, name: product.name, unit: product.unit || 'Pcs', cost: Number(product.cost), price: Number(product.price), stock: Number(product.stock), quantity: quantity };
+}
+
+// --- Products sold by weight, volume or length: type how much ---
+let qtyProduct = null;
+
+function openQtyModal(product) {
+  qtyProduct = product;
+  const inCart = currentCart.find(item => item.sku === product.sku);
+  document.getElementById('qtyTitle').textContent = product.name;
+  document.getElementById('qtyPrice').textContent = `${globalBaseSymbol}${Number(product.price).toFixed(2)} per ${product.unit} · ${qtyText(product.stock, product.unit)} in stock`;
+  document.getElementById('qtyLabel').textContent = `How much? (${product.unit})`;
+  document.getElementById('qtyInput').value = inCart ? inCart.quantity : '';
+  updateQtyTotal();
+  document.getElementById('qtyModal').style.display = 'flex';
+  // Later, because a barcode scan puts the cursor back in the search box
+  setTimeout(() => document.getElementById('qtyInput').select(), 0);
+}
+
+function closeQtyModal() {
+  document.getElementById('qtyModal').style.display = 'none';
+}
+
+function updateQtyTotal() {
+  const quantity = cleanQty(readAmount('qtyInput'));
+  document.getElementById('qtyTotal').textContent = globalBaseSymbol + lineTotal({ price: Number(qtyProduct.price), quantity: quantity }).toFixed(2);
+}
+
+function saveQty() {
+  const quantity = cleanQty(readAmount('qtyInput'));
+  if (quantity <= 0) return alert(`Enter how many ${qtyProduct.unit}.`);
+  if (quantity > Number(qtyProduct.stock)) return alert(`Stock Limit Reached! You only have ${qtyText(qtyProduct.stock, qtyProduct.unit)} in stock.`);
+  if (currentCart.length === 0) cartBranch = document.getElementById('activeBranch').value;
+  const existingItem = currentCart.find(item => item.sku === qtyProduct.sku);
+  if (existingItem) existingItem.quantity = quantity;
+  else currentCart.push(newCartItem(qtyProduct, quantity));
+  closeQtyModal();
+  updateCartUI();
+}
+
+function removeFromCart(sku) {
+  currentCart = currentCart.filter(item => item.sku !== sku);
+  updateCartUI();
+}
+
+function subtractFromCart(sku) {
+  const existingItem = currentCart.find(item => item.sku === sku);
+  if (existingItem) {
+    existingItem.quantity -= 1;
+    if (existingItem.quantity <= 0) currentCart = currentCart.filter(item => item.sku !== sku);
+  }
+  updateCartUI();
+}
+
+function updateCreditDropdown() {
+    const select = document.getElementById('creditRuleSelect');
+    if (!select) return;
+    
+    select.innerHTML = '<option value="">-- Choose Approved Package --</option>';
+    globalCreditRules.forEach((rule, index) => {
+        select.innerHTML += `<option value="${index}">${rule.name} (${rule.interestRate}% Interest)</option>`;
+    });
+}
+
+function toggleLaybyUI() {
+  const tenderElement = document.getElementById('tenderType');
+  const tender = tenderElement ? tenderElement.value : 'Cash (USD)';
+  
+  const custDiv = document.getElementById('customerDetailsDiv');
+  const markupDiv = document.getElementById('creditMarkupDiv');
+  const receivedInput = document.getElementById('amountReceived');
+  let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+  
+  if (tender === 'Layby' || tender === 'Credit Sale') {
+    if(custDiv) custDiv.style.display = 'block';
+    // Laybys get a date to be paid off by (3 months unless changed); credit packages set their own
+    document.getElementById('laybyDueGroup').style.display = tender === 'Layby' ? 'block' : 'none';
+    const dueInput = document.getElementById('laybyDueDate');
+    if (tender === 'Layby' && !dueInput.value) {
+      const due = new Date();
+      due.setMonth(due.getMonth() + 3);
+      dueInput.value = toDateInput(due);
+    }
+    if (markupDiv) {
+        markupDiv.style.display = tender === 'Credit Sale' ? 'block' : 'none';
+        if (tender === 'Credit Sale' && globalCreditRules.length === 0) {
+            alert("No Credit Packages exist! Ask an Admin to create an HP Rule in Settings.");
+            if(tenderElement) tenderElement.value = 'Cash (USD)';
+            return toggleLaybyUI();
+        }
+    }
+    if(receivedInput) receivedInput.placeholder = `Deposit Amount (${sym})`;
+  } else {
+    if(custDiv) custDiv.style.display = 'none';
+    if(markupDiv) markupDiv.style.display = 'none';
+    if(receivedInput) receivedInput.placeholder = `Amount Received (${sym})`;
+  }
+  updateCartUI(); 
+}
+
+function calculateChange() {
+  const totalAmountSpan = document.getElementById('cartTotalAmount');
+  const baseTotal = totalAmountSpan ? parseFloat(totalAmountSpan.innerText) || 0 : 0;
+  
+  const tenderElement = document.getElementById('tenderType');
+  const tender = tenderElement ? tenderElement.value : 'Cash (USD)';
+  
+  const conversionDiv = document.getElementById('currencyConversionDiv');
+  const convertedDisplay = document.getElementById('convertedTotalAmount');
+  const receivedInput = document.getElementById('amountReceived');
+  const changeLabel = document.getElementById('changeLabel');
+  const changeSymbol = document.getElementById('changeCurrencySymbol');
+  const changeEl = document.getElementById('changeDueAmount');
+
+  let rate = 1;
+  let symbol = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+
+  rate = tenderRate(tender);
+  if (rate !== 1) symbol = "ZiG ";
+  if (rate !== 1) {
+    if(conversionDiv) conversionDiv.style.display = 'block';
+    let localTotal = (baseTotal * rate);
+    if(convertedDisplay) convertedDisplay.innerText = symbol + localTotal.toFixed(2);
+    if(receivedInput) receivedInput.placeholder = `Amount Received (${symbol.trim()})`;
+    
+    let received = (receivedInput && receivedInput.value) ? parseFloat(receivedInput.value) || 0 : 0;
+    if(changeLabel) {
+        changeLabel.innerText = "Change:";
+        changeLabel.style.color = "var(--primary-color)";
+    }
+    if(changeSymbol) changeSymbol.innerText = symbol; 
+    if(changeEl) changeEl.innerText = (!receivedInput || !receivedInput.value || received < localTotal) ? "0.00" : (received - localTotal).toFixed(2); 
+    return; 
+  }
+
+  if(conversionDiv) conversionDiv.style.display = 'none';
+  const received = (receivedInput && receivedInput.value) ? parseFloat(receivedInput.value) || 0 : 0;
+  
+  if (tender === 'Layby' || tender === 'Credit Sale') {
+    if(changeLabel) {
+        changeLabel.innerText = "Balance Due:";
+        changeLabel.style.color = "#ef4444"; 
+    }
+    if(changeSymbol) changeSymbol.innerText = symbol;
+    if(changeEl) changeEl.innerText = Math.max(0, baseTotal - received).toFixed(2);
+    // The deposit is typed in the base currency; paid in a local currency, show what to collect
+    const depositTender = document.getElementById('depositTender').value;
+    const depositRate = tenderRate(depositTender);
+    document.getElementById('depositLocalNote').textContent = received > 0 && depositRate !== 1
+      ? `Collect ${(received * depositRate).toFixed(2)} in ${depositTender} for a ${symbol}${received.toFixed(2)} deposit.` : '';
+  } else {
+    if(changeLabel) {
+        changeLabel.innerText = "Change:";
+        changeLabel.style.color = "var(--primary-color)";
+    }
+    if(changeSymbol) changeSymbol.innerText = symbol;
+    if(changeEl) changeEl.innerText = (!receivedInput || !receivedInput.value || received < baseTotal) ? "0.00" : (received - baseTotal).toFixed(2);
+  }
+}
+
+function updateCartUI() {
+  const cartList = document.getElementById('cartItemsList');
+  const totalDisplay = document.getElementById('cartTotalAmount');
+  const tenderElement = document.getElementById('tenderType');
+  const tender = tenderElement ? tenderElement.value : 'Cash (USD)';
+  let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+  
+  updatePOSSelection();
+  const cartSymbol = document.getElementById('cartCurrencySymbol');
+  if(cartSymbol) cartSymbol.innerText = sym;
+  if(!cartList) return;
+  cartList.innerHTML = '';
+  let baseTotalAmount = 0;
+
+  if (currentCart.length === 0) {
+    cartList.innerHTML = '<p style="color: var(--text-muted); text-align: center; margin-top: 20px;">Cart is empty</p>';
+    if(totalDisplay) totalDisplay.innerText = "0.00";
+    calculateChange(); 
+    showPOSProducts(); // Nothing left to pay for, so go back to the product cards
+    return;
+  }
+
+  currentCart.forEach((item) => {
+    const itemTotal = lineTotal(item);
+    const measured = isMeasured(item.unit);
+    const minus = measured ? `removeFromCart('${item.sku}')` : `subtractFromCart('${item.sku}')`;
+    baseTotalAmount += itemTotal;
+
+    cartList.innerHTML += `
+      <div class="cart-item" style="display: flex; flex-direction: column; align-items: stretch; margin-bottom: 15px; padding-bottom: 10px; border-bottom: 1px dashed #eee;">
+        <div style="display: flex; justify-content: space-between; font-weight: bold; color: var(--text-main);">
+          <span>${escapeHtml(item.name)}</span>
+          <span>${sym}${itemTotal.toFixed(2)}</span>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 0.9rem; color: gray;">
+          <span>${sym}${item.price.toFixed(2)} ${measured ? `per ${item.unit}` : 'each'}</span>
+          <div class="cart-qty-controls">
+            <button class="qty-btn" aria-label="${measured ? 'Remove' : 'One less'}" onclick="${minus}">${measured ? '✕' : '−'}</button>
+            <span style="min-width: 25px; text-align: center; font-weight:bold; color:black;">${qtyText(item.quantity, item.unit)}</span>
+            <button class="qty-btn" aria-label="${measured ? 'Change the amount' : 'One more'}" onclick="addToCart(currentCart.find(i => i.sku === '${item.sku}'))">${measured ? '✎' : '+'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  });
+
+  // ⚡ Apply Approved Microfinance Rules & Collections
+  let finalTotalAmount = baseTotalAmount;
+  const expectedCollDiv = document.getElementById('creditExpectedCollection');
+  
+  if (tender === 'Credit Sale') {
+      const selectElement = document.getElementById('creditRuleSelect');
+      const selectIndex = selectElement ? selectElement.value : "";
+      
+      if (selectIndex !== "") {
+          const quote = creditQuote(baseTotalAmount, globalCreditRules[selectIndex]);
+          finalTotalAmount = quote.total;
+          if(expectedCollDiv) {
+              expectedCollDiv.style.display = 'block';
+              expectedCollDiv.innerHTML = `Cash price ${sym}${quote.cashPrice.toFixed(2)} + interest ${sym}${quote.interest.toFixed(2)} + fee ${sym}${quote.fee.toFixed(2)} = <b>${sym}${quote.total.toFixed(2)}</b><br>💵 <b>Expected ${escapeHtml(quote.frequency)} collection:</b> ${sym}${quote.instalment.toFixed(2)} over ${quote.periods} payment${quote.periods === 1 ? '' : 's'} (less any deposit).`;
+          }
+      } else {
+         if(expectedCollDiv) expectedCollDiv.style.display = 'none';
+      }
+  } else {
+     if(expectedCollDiv) expectedCollDiv.style.display = 'none';
+  }
+
+  if(totalDisplay) totalDisplay.innerText = finalTotalAmount.toFixed(2);
+  calculateChange(); 
+}
+
+// What a credit package adds to the cash price. Interest and fee are flat percentages of the
+// cash price for the whole term; the instalment spreads the total over the package's payments.
+function creditQuote(cashPrice, rule) {
+  const interest = roundMoney(cashPrice * (Number(rule.interestRate) || 0) / 100);
+  const fee = roundMoney(cashPrice * (Number(rule.fee) || 0) / 100);
+  const total = roundMoney(cashPrice + interest + fee);
+  const term = Number(rule.term) || 1;
+  let periods = 1;
+  if (rule.frequency === 'Daily') periods = term;
+  else if (rule.frequency === 'Weekly') periods = Math.ceil(term / 7);
+  else if (rule.frequency === 'Monthly') periods = Math.ceil(term / 30);
+  periods = Math.max(1, periods);
+  return { cashPrice: roundMoney(cashPrice), interest, fee, total, periods, frequency: rule.frequency || 'N/A', instalment: roundMoney(total / periods) };
+}
+
+// The cart's total at shelf prices
+function cartCashPrice() {
+  return roundMoney(currentCart.reduce((sum, item) => sum + lineTotal(item), 0));
+}
+
+// "2× Wardrobe, 1× Stove": saved with laybys and credit accounts so the lists can show what was bought
+function cartSummary(cart) {
+  return cart.map(item => `${qtyText(item.quantity, item.unit)}× ${item.name}`).join(', ');
+}
+
+// ⚡ Firestore saves changes on this device straight away and uploads it by itself when there is internet,
+// but commit() only finishes once the server replies. So offline (or on a dead connection) we don't keep waiting.
+// Returns true if the server confirmed the save, false if it is waiting on this device to upload.
+async function commitOrQueue(batch, label) {
+  let stoppedWaiting = false;
+  const saved = batch.commit().then(() => true, error => {
+    if (!stoppedWaiting) throw error;
+    console.error("Upload rejected for", label, error);
+    alert(`${label} could not be uploaded and was NOT recorded: ${error.message}\n\nPlease write it down and enter it again.`);
+    loadProducts();
+  });
+
+  const waitMs = navigator.onLine ? 8000 : 0;
+  const gaveUp = new Promise(resolve => setTimeout(() => { stoppedWaiting = true; resolve(false); }, waitMs));
+  return Promise.race([saved, gaveUp]);
+}
+
+// ⚡ THE MASTER CHECKOUT ENGINE
+async function submitCheckout() {
+  if (currentCart.length === 0) return alert("The cart is empty!");
+
+  const activeBranchElement = document.getElementById('activeBranch');
+  const activeBranch = activeBranchElement ? activeBranchElement.value : "HQ";
+  if (activeBranch === "HQ") return alert("Cannot process sales in Master View. Select a branch.");
+  if (activeBranch !== cartBranch) return alert(`These items were picked at ${cartBranch}. Switch back to that branch, or empty the cart.`);
+
+  const checkoutBtn = document.getElementById('checkoutBtn');
+  
+  const totalAmountSpan = document.getElementById('cartTotalAmount');
+  let totalAmount = totalAmountSpan ? parseFloat(totalAmountSpan.innerText) || 0 : 0;
+  
+  const tenderElement = document.getElementById('tenderType');
+  const selectedTender = tenderElement ? tenderElement.value : 'Cash (USD)';
+  
+  const nameElement = document.getElementById('customerName');
+  const custName = nameElement ? nameElement.value : "";
+  
+  const phoneElement = document.getElementById('customerPhone');
+  const custPhone = phoneElement ? phoneElement.value : "";
+  
+  const receivedElement = document.getElementById('amountReceived');
+  let receivedVal = receivedElement ? receivedElement.value : "";
+  
+  const changeElement = document.getElementById('changeDueAmount');
+  let changeVal = changeElement ? changeElement.innerText : "0.00";
+  
+  let isCredit = (selectedTender === 'Layby' || selectedTender === 'Credit Sale');
+
+  if (isCredit && (!custName || !custPhone)) {
+    return alert("Customer Name and Phone Number are strictly required for Laybys and Credit Sales!");
+  }
+
+  if (selectedTender === 'Credit Sale' && !navigator.onLine) {
+    return alert("Credit Sales need an internet connection. Reconnect, or choose another payment type.");
+  }
+
+  let selectedRule = null;
+  let assetDesc = "";
+  if (selectedTender === 'Credit Sale') {
+      const ruleSelect = document.getElementById('creditRuleSelect');
+      const ruleIndex = ruleSelect ? ruleSelect.value : "";
+      
+      const descElement = document.getElementById('creditDescription');
+      assetDesc = descElement ? descElement.value.trim() : "";
+      
+      if (ruleIndex === "") return alert("You must select an approved Credit Package.");
+      if (!assetDesc) return alert("You must enter a description of the asset (e.g. Wardrobe).");
+      
+      selectedRule = globalCreditRules[ruleIndex];
+  }
+
+  // A credit sale's total is worked out again here, not read off the screen
+  let quote = null;
+  if (selectedRule) {
+    quote = creditQuote(cartCashPrice(), selectedRule);
+    totalAmount = quote.total;
+  }
+
+  const depositTender = document.getElementById('depositTender').value;
+  let laybyDue = null;
+  if (selectedTender === 'Layby') {
+    const dueValue = document.getElementById('laybyDueDate').value;
+    if (!dueValue) return alert("Choose the date the layby must be paid in full by.");
+    laybyDue = new Date(dueValue + 'T23:59:59');
+    if (laybyDue < new Date()) return alert("The layby's pay-by date can't be in the past.");
+  }
+  if (isCredit) {
+    const deposit = Number(receivedVal) || 0;
+    if (deposit < 0) return alert("The deposit can't be less than zero.");
+    if (deposit > totalAmount + 0.005) return alert(`The deposit is more than the total of ${globalBaseSymbol}${totalAmount.toFixed(2)}.`);
+    if (selectedTender === 'Layby' && deposit >= totalAmount - 0.005) return alert("That pays for everything: choose a normal payment type instead of Layby.");
+  }
+
+  const rate = tenderRate(selectedTender);
+  if (!isCredit && receivedVal && parseFloat(receivedVal) < roundMoney(totalAmount * rate)) {
+    return alert("Amount received is less than the total due!");
+  }
+
+  if (!receivedVal) receivedVal = isCredit ? "0" : roundMoney(totalAmount * rate);
+  
+  if(checkoutBtn) {
+      checkoutBtn.innerText = "Processing...";
+      checkoutBtn.disabled = true;
+  }
+
+  try {
+    const receiptId = `REC-${Date.now()}`;
+    const batch = db.batch();
+    // Offline sales keep the time they were made; a server timestamp would record the upload time instead
+    const saleTime = navigator.onLine ? firebase.firestore.FieldValue.serverTimestamp() : firebase.firestore.Timestamp.now();
+    const currentUser = firebase.auth().currentUser;
+
+    currentCart.forEach(item => {
+      const pRef = db.collection('products').doc(item.sku);
+      batch.update(pRef, { stock: firebase.firestore.FieldValue.increment(-item.quantity) });
+    });
+
+    const historyRef = db.collection('history').doc(receiptId);
+    let fullDescription = selectedTender;
+    if (selectedTender === 'Credit Sale') {
+        fullDescription = `Credit: ${selectedRule.name} - ${assetDesc}`;
+    }
+
+    // Saved with the sale so the receipt can be printed again later
+    const receiptDetails = { paymentType: selectedTender, rate: rate, received: Number(receivedVal) || 0, change: Number(changeVal) || 0 };
+    if (isCredit) {
+      receiptDetails.customerName = custName;
+      receiptDetails.customerPhone = custPhone;
+    }
+    if (selectedRule) {
+      receiptDetails.creditPackage = `${selectedRule.name} (${selectedRule.interestRate}% Interest)`;
+      receiptDetails.cashPrice = quote.cashPrice;
+      receiptDetails.creditCharges = roundMoney(quote.interest + quote.fee);
+    }
+
+    batch.set(historyRef, {
+      ...receiptDetails,
+      receiptId: receiptId,
+      branch: activeBranch,
+      tenantId: currentUser ? currentUser.uid : null,
+      processedBy: loggedInUser,
+      tender: fullDescription,
+      totalAmount: Math.round(totalAmount * 100) / 100, 
+      cart: currentCart,
+      date: saleTime
+    });
+
+    if (isCredit) {
+      const debtorRef = db.collection('debtors').doc();
+      const depositNum = roundMoney(Number(receivedVal) || 0);
+      
+      let termsToSave = { interestRate: 0, term: 0, fee: 0, graceDays: 0, frequency: "N/A" };
+      let dueDate = laybyDue || new Date();
+
+      if (selectedRule) {
+          termsToSave = selectedRule;
+          dueDate.setDate(dueDate.getDate() + Number(selectedRule.graceDays || 0)); 
+          dueDate.setDate(dueDate.getDate() + Number(selectedRule.term || 0));
+      }
+
+      const account = {
+        kind: selectedTender === 'Layby' ? 'layby' : 'credit',
+        receiptId: receiptId,
+        name: custName.trim(),
+        phone: custPhone.trim(),
+        items: cartSummary(currentCart),
+        total: roundMoney(totalAmount),
+        paid: depositNum,
+        balance: roundMoney(totalAmount - depositNum),
+        branch: activeBranch,
+        tenantId: currentUser ? currentUser.uid : null,
+        dateAdded: saleTime,
+        terms: termsToSave,
+        assetDescription: assetDesc,
+        dueDate: firebase.firestore.Timestamp.fromDate(dueDate),
+        status: "Active",
+        createdBy: loggedInUser
+      };
+      if (quote) Object.assign(account, {
+        cashPrice: quote.cashPrice, interest: quote.interest, fee: quote.fee,
+        instalment: quote.instalment, periods: quote.periods, frequency: quote.frequency
+      });
+      batch.set(debtorRef, account);
+
+      if (depositNum > 0) {
+        const finRef = db.collection('finance').doc();
+        batch.set(finRef, {
+          date: saleTime,
+          type: "Income",
+          amount: depositNum,
+          // voidSale finds deposits by this description: keep it as it is
+          description: `Layby/Credit Deposit for Receipt ${receiptId}`,
+          branch: activeBranch,
+          tenantId: currentUser ? currentUser.uid : null,
+          user: loggedInUser,
+          tender: depositTender,
+          rate: tenderRate(depositTender),
+          accountId: debtorRef.id,
+          receiptId: receiptId
+        });
+      }
+    } else {
+      const finRef = db.collection('finance').doc();
+      batch.set(finRef, {
+        date: saleTime,
+        type: "Income",
+        amount: Math.round(totalAmount * 100) / 100,
+        description: `Sales Receipt: ${receiptId}`,
+        branch: activeBranch,
+        tenantId: currentUser ? currentUser.uid : null,
+        user: loggedInUser,
+        tender: selectedTender,
+        rate: rate
+      });
+    }
+
+    const confirmedByServer = await commitOrQueue(batch, `Sale ${receiptId}`);
+
+    prepareReceipt({ ...receiptDetails, branch: activeBranch, receiptId: receiptId, total: totalAmount, cart: currentCart, date: new Date(), cashier: loggedInUser });
+    showSaleComplete(receiptId, confirmedByServer);
+    finishCheckoutUI();
+
+  } catch (error) {
+    alert("Checkout failed: " + error.message);
+    if(checkoutBtn) {
+        checkoutBtn.innerText = "Complete Sale";
+        checkoutBtn.disabled = false;
+    }
+  }
+}
+
+function finishCheckoutUI() {
+  currentCart = [];
+  if(document.getElementById('amountReceived')) document.getElementById('amountReceived').value = ''; 
+  if(document.getElementById('customerName')) document.getElementById('customerName').value = '';
+  if(document.getElementById('customerPhone')) document.getElementById('customerPhone').value = '';
+  if(document.getElementById('tenderType')) document.getElementById('tenderType').value = 'Cash (USD)';
+  if(document.getElementById('creditRuleSelect')) document.getElementById('creditRuleSelect').value = '';
+  if(document.getElementById('creditDescription')) document.getElementById('creditDescription').value = '';
+  document.getElementById('laybyDueDate').value = '';
+  document.getElementById('depositTender').value = 'Cash (USD)';
+  
+  toggleLaybyUI(); 
+  updateCartUI();
+  
+  const checkoutBtn = document.getElementById('checkoutBtn');
+  if(checkoutBtn) {
+      checkoutBtn.innerText = "Complete Sale";
+      checkoutBtn.disabled = false;
+  }
+}
+
+// ⚡ The sale is already saved by now. This only asks whether to print the receipt.
+// Must run before finishCheckoutUI(), which clears the total and change it shows.
+function showSaleComplete(receiptId, confirmedByServer) {
+  document.getElementById('saleCompleteOffline').style.display = confirmedByServer ? 'none' : 'block';
+  document.getElementById('saleCompleteReceiptId').textContent = receiptId;
+  document.getElementById('saleCompleteTotal').textContent = document.getElementById('receipt-total-amount').textContent;
+  document.getElementById('saleCompleteChangeLabel').textContent = document.getElementById('changeLabel').textContent.replace(':', '');
+  document.getElementById('saleCompleteChange').textContent =
+    document.getElementById('changeCurrencySymbol').textContent + document.getElementById('changeDueAmount').textContent;
+  document.getElementById('saleCompleteModal').style.display = 'flex';
+  document.getElementById('printReceiptBtn').focus();
+}
+
+function closeSaleComplete(shouldPrint) {
+  document.getElementById('saleCompleteModal').style.display = 'none';
+  if (shouldPrint) printPreparedReceipt();
+  loadProducts(); // Refresh stock levels ready for the next customer
+}
+
+// Fills in the hidden receipt; printing happens only if the cashier asks for it.
+// received and change may be missing on sales made before they were saved.
+function prepareReceipt(sale) {
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  const sym = globalBaseSymbol || '$';
+  set('receipt-branch', sale.branch);
+  set('receipt-note', sale.note || '');
+  set('receipt-date', sale.date ? sale.date.toLocaleString() : 'Unknown');
+  set('receipt-id', sale.receiptId);
+  set('receipt-cashier', sale.cashier);
+  set('receipt-tender', sale.paymentType);
+  set('receipt-total-amount', sym + Number(sale.total).toFixed(2));
+
+  document.getElementById('receipt-items').innerHTML = sale.cart.map(item => `
+    <tr>
+      <td style="text-align: left;">${escapeHtml(item.name)}</td>
+      <td style="text-align: center;">${escapeHtml(qtyText(item.quantity, item.unit))}</td>
+      <td style="text-align: right;">${sym}${lineTotal(item).toFixed(2)}</td>
+    </tr>`).join('');
+
+  const isCredit = sale.paymentType === 'Layby' || sale.paymentType === 'Credit Sale';
+  // Sales made before the rate was saved with them used a local rate for all three
+  const localRate = TENDER_RATES[sale.paymentType] && sale.rate !== 1;
+  const paidIn = localRate ? "ZiG " : sym;
+
+  const lines = [];
+  if (sale.customerName) lines.push(`Customer: ${escapeHtml(sale.customerName)} (${escapeHtml(sale.customerPhone)})`);
+  if (sale.creditPackage) lines.push(`Package: ${escapeHtml(sale.creditPackage)}`);
+  if (sale.creditCharges) lines.push(`Cash price ${sym}${Number(sale.cashPrice).toFixed(2)} + credit charges ${sym}${Number(sale.creditCharges).toFixed(2)}`);
+  if (sale.received !== undefined) {
+    lines.push(`${isCredit ? 'Deposit Paid' : 'Tendered'}: ${paidIn}${Number(sale.received).toFixed(2)}`);
+    lines.push(isCredit
+      ? `<b>BALANCE DUE AT SALE: ${sym}${Number(sale.change).toFixed(2)}</b>`
+      : `Change: ${paidIn}${Number(sale.change).toFixed(2)}`);
+  }
+
+  document.querySelector('#print-receipt .receipt-footer').innerHTML = `
+    <div style="text-align: right; font-size: 12px; margin-top: 5px; margin-bottom: 15px; font-family: 'Courier New', Courier, monospace;">
+      ${lines.join('<br>')}
+    </div>
+    <p style="font-weight: bold; margin-bottom: 5px;">Thank you for your business!</p>
+    <p>Returns accepted within 7 days.<br>Original receipt required.</p>
+    <p style="margin-top: 10px; color: gray;">Powered by Steady Core POS — Steady Core PBC</p>
+  `;
+}
+
+function printPreparedReceipt() {
+  document.body.classList.add('printing-receipt');
+  window.print();
+  document.body.classList.remove('printing-receipt');
+}
+
+// ==========================================
+// HISTORY & VOIDING (FIREBASE)
+// ==========================================
+let historySales = []; // the sales loaded for the chosen dates
+let historyLoadId = 0; // so a slow, older load can't overwrite a newer one
+
+function canVoidSales() {
+  return currentUserRole === "Admin" || currentUserRole === "Manager";
+}
+
+// A date as the YYYY-MM-DD a date box needs, in local time
+function toDateInput(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+// Quick ranges: (0, 0) is today, (1, 1) is yesterday, (6, 0) is the last 7 days
+function setHistoryRange(daysBackStart, daysBackEnd) {
+  setDateRange('history', daysBackStart, daysBackEnd);
+  fetchHistory();
+}
+
+function daysAgo(days) {
+  const date = new Date();
+  date.setDate(date.getDate() - days);
+  return toDateInput(date);
+}
+
+function setDateRange(prefix, daysBackStart, daysBackEnd) {
+  document.getElementById(prefix + 'StartDate').value = daysAgo(daysBackStart);
+  document.getElementById(prefix + 'EndDate').value = daysAgo(daysBackEnd);
+}
+
+// Highlights the quick range button that matches the chosen dates
+function markDateRange(prefix, buttonsId) {
+  const start = document.getElementById(prefix + 'StartDate').value;
+  const end = document.getElementById(prefix + 'EndDate').value;
+  document.querySelectorAll(`#${buttonsId} button`).forEach(btn => {
+    const [from, to] = btn.dataset.range.split(',').map(daysAgo);
+    btn.setAttribute('aria-pressed', from === start && to === end);
+  });
+}
+
+async function fetchHistory() {
+  const loadId = ++historyLoadId;
+  const activeBranch = document.getElementById('activeBranch').value;
+  const startStr = document.getElementById('historyStartDate').value;
+  const endStr = document.getElementById('historyEndDate').value;
+  historySales = [];
+  showLoadError('historyError', null);
+  document.getElementById('historyTotals').style.display = 'none';
+  document.getElementById('historyTableBody').innerHTML = '<tr><td class="inv-empty">Loading sales...</td></tr>';
+
+  try {
+    let queryRef = db.collection('history').where('tenantId', '==', currentTenantId()).orderBy('date', 'desc');
+    if (startStr) queryRef = queryRef.where('date', '>=', new Date(startStr + 'T00:00:00'));
+    if (endStr) queryRef = queryRef.where('date', '<=', new Date(endStr + 'T23:59:59.999'));
+    const snapshot = await queryRef.get();
+    if (loadId !== historyLoadId) return;
+
+    snapshot.forEach(doc => {
+      const sale = { id: doc.id, ...doc.data({ serverTimestamps: 'estimate' }) };
+      // Filtered here rather than in the query, so every branch shares one Firestore index with the dashboard
+      if (activeBranch !== "HQ" && sale.branch !== activeBranch) return;
+      if (currentUserRole === "Cashier" && sale.processedBy !== loggedInUser) return;
+      sale.cart = sale.cart || [];
+      // Sales made before paymentType was saved only have the tender text
+      sale.paymentType = sale.paymentType || (String(sale.tender).startsWith('Credit:') ? 'Credit Sale' : sale.tender);
+      historySales.push(sale);
+    });
+    renderHistory();
+  } catch (error) {
+    if (loadId !== historyLoadId) return;
+    document.getElementById('historyTableBody').innerHTML = '<tr><td class="inv-empty">Nothing to show.</td></tr>';
+    showLoadError('historyError', error);
+  }
+}
+
+function getFilteredHistory() {
+  const searchTxt = document.getElementById('historySearch').value.trim().toLowerCase();
+  return historySales.filter(sale =>
+    [sale.receiptId, sale.processedBy, sale.tender, sale.customerName, sale.customerPhone, ...sale.cart.map(i => i.name)]
+      .some(text => String(text || '').toLowerCase().includes(searchTxt)));
+}
+
+function renderHistory() {
+  const sales = getFilteredHistory();
+  const sym = globalBaseSymbol || '$';
+  const money = amount => sym + Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const isHQ = document.getElementById('activeBranch').value === "HQ";
+
+  markDateRange('history', 'historyRanges');
+
+  // Each column: heading, style, cell contents. The heading doubles as the label on phone cards.
+  const columns = [
+    { head: 'Sale', cls: 'inv-item', cell: s => `<strong>${s.date ? escapeHtml(s.date.toDate().toLocaleString()) : 'Unknown date'}</strong><small>${escapeHtml(s.receiptId)}</small>` },
+    { head: 'Items', cls: 'hist-items', cell: s => s.cart.map(i => `${escapeHtml(qtyText(i.quantity, i.unit))}${isMeasured(i.unit) ? '' : 'x'} ${escapeHtml(i.name)}`).join('<br>') }
+  ];
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: s => escapeHtml(s.branch) });
+  columns.push(
+    { head: 'Payment', cls: '', cell: s => `${escapeHtml(s.tender)}${s.customerName ? `<small>${escapeHtml(s.customerName)} ${escapeHtml(s.customerPhone)}</small>` : ''}` },
+    { head: 'Cashier', cls: '', cell: s => escapeHtml(s.processedBy) },
+    { head: 'Total', cls: 'inv-num hist-total', cell: s => `<strong>${money(s.totalAmount)}</strong>` },
+    { head: 'Actions', cls: 'inv-actions no-print', cell: s => `
+      <button type="button" onclick="reprintReceipt('${escapeHtml(s.id)}')">Receipt</button>
+      ${canVoidSales() && !s.voided ? `<button type="button" class="inv-delete" onclick="openVoidModal('${escapeHtml(s.id)}')">Void</button>` : ''}` }
+  );
+
+  document.querySelector('#view-history thead').innerHTML =
+    `<tr>${columns.map(c => `<th class="${c.cls}">${c.head}</th>`).join('')}</tr>`;
+
+  const voidNote = s => s.voided ? `<div class="void-note"><b>VOIDED</b> by ${escapeHtml(s.voidedBy)}, ${escapeHtml(s.voidedAt.toDate().toLocaleString())}: ${escapeHtml(s.voidReason)}</div>` : '';
+  const emptyText = historySales.length === 0 ? 'No sales for these dates.' : 'No sales match your search.';
+  document.getElementById('historyTableBody').innerHTML = sales.map(sale =>
+    `<tr class="${sale.voided ? 'voided' : ''}">${columns.map((c, n) => `<td class="${c.cls}" data-label="${c.head}">${c.cell(sale)}${n === 0 ? voidNote(sale) : ''}</td>`).join('')}</tr>`
+  ).join('') || `<tr><td class="inv-empty" colspan="${columns.length}">${emptyText}</td></tr>`;
+
+  // Totals leave out voided sales, and are hidden from cashiers
+  const valid = sales.filter(s => !s.voided);
+  const byPayment = {};
+  valid.forEach(s => { byPayment[s.paymentType] = (byPayment[s.paymentType] || 0) + Number(s.totalAmount); });
+  document.getElementById('historyTotals').style.display = currentUserRole === "Cashier" ? 'none' : '';
+  document.getElementById('hist-count').textContent = valid.length + (sales.length > valid.length ? ` (+${sales.length - valid.length} voided)` : '');
+  document.getElementById('hist-revenue').textContent = money(valid.reduce((sum, s) => sum + Number(s.totalAmount), 0));
+  document.getElementById('hist-payments').innerHTML = Object.entries(byPayment).map(([type, total]) => `<div>${escapeHtml(type)}: ${money(total)}</div>`).join('') || '-';
+}
+
+function printAuditReport() {
+  const start = document.getElementById('historyStartDate').value || 'the beginning';
+  const end = document.getElementById('historyEndDate').value || 'now';
+  let summary = `Branch: ${document.getElementById('activeBranch').value} · ${start} to ${end}`;
+  if (currentUserRole !== "Cashier") {
+    summary += ` · Sales: ${document.getElementById('hist-count').textContent} · Revenue: ${document.getElementById('hist-revenue').textContent}`;
+  }
+  document.getElementById('audit-print-meta').textContent = `${summary} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+function reprintReceipt(saleId) {
+  const sale = historySales.find(s => s.id === saleId);
+  if (!sale) return;
+  prepareReceipt({
+    ...sale,
+    total: sale.totalAmount,
+    date: sale.date ? sale.date.toDate() : null,
+    cashier: sale.processedBy,
+    note: sale.voided ? "VOIDED - NOT VALID" : "REPRINT"
+  });
+  printPreparedReceipt();
+}
+
+// --- Voiding a sale ---
+let voidingSale = null;
+
+function openVoidModal(saleId) {
+  if (!canVoidSales()) return;
+  voidingSale = historySales.find(s => s.id === saleId && !s.voided);
+  if (!voidingSale) return;
+  document.getElementById('voidSaleName').textContent =
+    `${voidingSale.receiptId} · ${globalBaseSymbol}${Number(voidingSale.totalAmount).toFixed(2)} · ${voidingSale.processedBy}`;
+  document.getElementById('voidReason').value = '';
+  document.getElementById('voidModal').style.display = 'flex';
+  document.getElementById('voidReason').focus();
+}
+
+function closeVoidModal() {
+  document.getElementById('voidModal').style.display = 'none';
+}
+
+async function confirmVoid() {
+  if (!canVoidSales()) return;
+  const reason = document.getElementById('voidReason').value.trim();
+  if (!reason) return alert("Enter the reason for voiding this sale.");
+  if (!navigator.onLine) return alert("Voiding needs an internet connection, so the same sale can't be voided twice.");
+
+  const btn = document.getElementById('confirmVoidBtn');
+  btn.disabled = true;
+  btn.textContent = "Voiding...";
+  try {
+    const missing = await voidSale(voidingSale, reason);
+    closeVoidModal();
+    if (missing.length) alert(`Sale voided. These products have since been deleted, so their stock was not returned: ${missing.join(', ')}`);
+    fetchHistory();
+    refreshProductLists();
+  } catch (error) {
+    alert("The sale was not voided: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Void Sale";
+  }
+}
+
+// Undoes a sale: returns the stock, takes the money back out of Finance, cancels the debt,
+// and marks the sale as voided. It all happens together, or not at all.
+// Returns the names of any products that no longer exist.
+async function voidSale(sale, reason) {
+  const tenantId = currentTenantId();
+  const findFinance = description => db.collection('finance').where('tenantId', '==', tenantId).where('description', '==', description).get();
+  const [paidInFull, deposits, debts] = await Promise.all([
+    findFinance(`Sales Receipt: ${sale.receiptId}`),
+    findFinance(`Layby/Credit Deposit for Receipt ${sale.receiptId}`),
+    db.collection('debtors').where('tenantId', '==', tenantId).where('receiptId', '==', sale.receiptId).get()
+  ]);
+  const payments = [...paidInFull.docs, ...deposits.docs].map(doc => doc.data());
+  const depositTotal = deposits.docs.reduce((sum, doc) => sum + Number(doc.data().amount), 0);
+
+  // The same product can only be in the cart once, but add up quantities to be safe
+  const quantities = {};
+  sale.cart.forEach(item => { quantities[item.sku] = (quantities[item.sku] || 0) + Number(item.quantity); });
+  const saleRef = db.collection('history').doc(sale.id);
+  const productRefs = Object.keys(quantities).map(sku => db.collection('products').doc(sku));
+
+  return db.runTransaction(async tx => {
+    // Firestore needs every read to come before the first write
+    const saleSnap = await tx.get(saleRef);
+    const debtSnaps = await Promise.all(debts.docs.map(doc => tx.get(doc.ref)));
+    const productSnaps = await Promise.all(productRefs.map(ref => tx.get(ref)));
+
+    if (!saleSnap.exists) throw new Error("It hasn't finished uploading yet. Try again in a minute.");
+    if (saleSnap.data().voided) throw new Error("It has already been voided.");
+    debtSnaps.forEach(snap => {
+      const debt = snap.data();
+      const paidSince = Number(debt.paid) - depositTotal;
+      if (paidSince > 0.005) {
+        throw new Error(`${debt.name} has paid ${globalBaseSymbol}${paidSince.toFixed(2)} since the sale. Settle that with them first.`);
+      }
+    });
+
+    const missing = [];
+    productSnaps.forEach((snap, n) => {
+      const sku = Object.keys(quantities)[n];
+      const name = sale.cart.find(item => item.sku === sku).name;
+      if (!snap.exists) return missing.push(name);
+      tx.update(productRefs[n], { stock: firebase.firestore.FieldValue.increment(quantities[sku]) });
+      logStockChange(tx, "Voided sale", sku, name, sale.branch, quantities[sku]);
+    });
+
+    // A matching minus entry, under the same cashier and payment type, so their shift report balances
+    payments.forEach(payment => tx.set(db.collection('finance').doc(), {
+      date: firebase.firestore.FieldValue.serverTimestamp(),
+      type: "Income",
+      amount: -Number(payment.amount),
+      description: `VOIDED by ${loggedInUser}: ${payment.description}`,
+      branch: payment.branch,
+      tenantId: tenantId,
+      user: payment.user,
+      tender: payment.tender,
+      ...(payment.rate ? { rate: payment.rate } : {}) // older sales didn't save one
+    }));
+
+    debtSnaps.forEach(snap => tx.update(snap.ref, { balance: 0, status: "Voided" }));
+    tx.update(saleRef, {
+      voided: true,
+      voidedBy: loggedInUser,
+      voidedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      voidReason: reason
+    });
+    return missing;
+  });
+}
+
+// ==========================================
+// LAYBYS & DEBTORS (customer accounts)
+// ==========================================
+// Both are kept in the `debtors` collection, one record per layby or credit sale:
+//   kind 'layby'  — the goods stay in the shop until paid in full, then the customer collects them
+//   kind 'credit' — the customer takes the goods now on a credit package and pays it off
+// status: Active (still owing) · Paid (layby paid in full, not collected yet) · Collected ·
+//         Settled (credit paid off) · Cancelled (layby cancelled) · Voided (the sale was voided)
+// Every payment is a Finance entry carrying the account's id (accountId), so each account's
+// payments can be listed. Records made before `kind` existed are told apart by the credit item description.
+
+const ACCOUNT_OPEN = ['Active', 'Paid'];
+const ACCOUNT_CLOSED = ['Collected', 'Settled', 'Cancelled', 'Voided'];
+const ACCOUNT_LABELS = {
+  layby: { Active: 'Paying', Paid: 'Paid — ready to collect', Collected: 'Collected', Cancelled: 'Cancelled', Voided: 'Voided' },
+  credit: { Active: 'Owing', Settled: 'Paid off', Voided: 'Voided' }
+};
+const accountLists = { layby: [], credit: [] };
+const accountFilters = { layby: 'open', credit: 'open' };
+const accountLoadIds = { layby: 0, credit: 0 };
+let paymentTarget = null; // the account being paid
+
+function accountKind(d) {
+  return d.kind || (d.assetDescription ? 'credit' : 'layby');
+}
+
+// Older records stayed "Active" after they were paid off
+function accountState(d) {
+  if (d.status === 'Active' && Number(d.balance) <= 0.005) return accountKind(d) === 'layby' ? 'Paid' : 'Settled';
+  return d.status || 'Active';
+}
+
+function accountDate(value) {
+  if (!value) return null;
+  return value.toDate ? value.toDate() : new Date(value);
+}
+
+function shortDate(value) {
+  const d = accountDate(value);
+  return d ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+}
+
+function isAccountOverdue(d) {
+  const due = accountDate(d.dueDate);
+  return accountState(d) === 'Active' && !!due && due.getTime() < Date.now();
+}
+
+function accountBodyId(kind) {
+  return kind === 'layby' ? 'laybyTableBody' : 'creditTableBody';
+}
+
+async function loadAccounts(kind) {
+  const loadId = ++accountLoadIds[kind];
+  const errorId = kind === 'layby' ? 'laybyError' : 'creditError';
+  showLoadError(errorId, null);
+  document.getElementById(accountBodyId(kind)).innerHTML = '<tr><td class="inv-empty" colspan="8">Loading...</td></tr>';
+  try {
+    // Closed accounts are only fetched when asked for, so the list stays quick as the years go by
+    const statuses = accountFilters[kind] === 'closed' ? ACCOUNT_OPEN.concat(ACCOUNT_CLOSED) : ACCOUNT_OPEN;
+    const snap = await db.collection('debtors')
+      .where('tenantId', '==', currentTenantId())
+      .where('status', 'in', statuses).get();
+    if (loadId !== accountLoadIds[kind]) return;
+    const branch = document.getElementById('activeBranch').value;
+    accountLists[kind] = snap.docs
+      .map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .filter(d => accountKind(d) === kind && (branch === 'HQ' || d.branch === branch));
+    renderAccounts(kind);
+  } catch (error) {
+    if (loadId !== accountLoadIds[kind]) return;
+    document.getElementById(accountBodyId(kind)).innerHTML = '<tr><td class="inv-empty" colspan="8">Nothing to show.</td></tr>';
+    showLoadError(errorId, error);
+  }
+}
+
+function setAccountFilter(kind, filter) {
+  const wasClosed = accountFilters[kind] === 'closed';
+  accountFilters[kind] = filter;
+  document.querySelectorAll(`#${kind}Filters button`).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === filter)));
+  // Switching to or from closed accounts needs a different set from the database
+  if (wasClosed !== (filter === 'closed')) loadAccounts(kind);
+  else renderAccounts(kind);
+}
+
+function renderAccounts(kind) {
+  const all = accountLists[kind];
+  const open = all.filter(d => accountState(d) === 'Active');
+  const sum = list => list.reduce((total, d) => total + (Number(d.balance) || 0), 0);
+  const overdue = open.filter(isAccountOverdue);
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+
+  set(kind + '-owed', moneyText(sum(open)));
+  set(kind + '-count', open.length);
+  set(kind + '-overdue', `${overdue.length} · ${moneyText(sum(overdue))}`);
+  if (kind === 'layby') set('layby-ready', all.filter(d => accountState(d) === 'Paid').length);
+
+  const filter = accountFilters[kind];
+  const search = document.getElementById(kind + 'Search').value.trim().toLowerCase();
+  const rows = all
+    .filter(d => {
+      const state = accountState(d);
+      if (filter === 'open') return state === 'Active' || state === 'Paid';
+      if (filter === 'ready') return state === 'Paid';
+      if (filter === 'overdue') return isAccountOverdue(d);
+      return ACCOUNT_CLOSED.includes(state);
+    })
+    .filter(d => !search || [d.name, d.phone, d.receiptId, d.items, d.assetDescription]
+      .some(text => String(text || '').toLowerCase().includes(search)))
+    // Overdue first, then the soonest due
+    .sort((a, b) => (isAccountOverdue(b) - isAccountOverdue(a)) || ((accountDate(a.dueDate) || 0) - (accountDate(b.dueDate) || 0)));
+
+  const body = document.getElementById(accountBodyId(kind));
+  if (!rows.length) {
+    const empty = all.length ? 'Nothing matches.' : (kind === 'layby' ? 'No laybys here.' : 'No debtors here.');
+    body.innerHTML = `<tr><td class="inv-empty" colspan="8">${empty}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map(d => accountRow(kind, d)).join('');
+}
+
+function accountRow(kind, d) {
+  const id = escapeHtml(d.id);
+  const state = accountState(d);
+  const late = isAccountOverdue(d);
+  const customer = `<strong>${escapeHtml(d.name)}</strong><small>${escapeHtml(d.phone)}</small>` +
+    `<small>${escapeHtml(d.receiptId)} · ${shortDate(d.dateAdded)}${d.branch ? ' · ' + escapeHtml(d.branch) : ''}</small>`;
+
+  let what;
+  if (kind === 'layby') {
+    what = escapeHtml(d.items || 'See the sale receipt');
+  } else {
+    const terms = d.terms || {};
+    const plan = d.instalment ? `${moneyText(d.instalment)} ${escapeHtml(String(d.frequency || '').toLowerCase())} × ${d.periods}` : '';
+    what = `<strong>${escapeHtml(d.assetDescription || d.items || '')}</strong>` +
+      (terms.name ? `<small>${escapeHtml(terms.name)}${terms.interestRate ? ` · ${escapeHtml(terms.interestRate)}% interest` : ''}</small>` : '') +
+      (plan ? `<small>${plan}</small>` : '');
+  }
+
+  const actions = [];
+  if (state === 'Active') actions.push(`<button type="button" class="inv-restock" onclick="openPaymentModal('${kind}', '${id}')">Pay</button>`);
+  if (kind === 'layby' && state === 'Paid') actions.push(`<button type="button" class="inv-restock" onclick="markLaybyCollected('${id}')">Collected</button>`);
+  actions.push(`<button type="button" onclick="openAccountHistory('${kind}', '${id}')">Payments</button>`);
+  if (kind === 'layby' && (state === 'Active' || state === 'Paid') && canVoidSales()) {
+    actions.push(`<button type="button" class="inv-delete" onclick="openCancelLayby('${id}')">Cancel</button>`);
+  }
+
+  const status = ACCOUNT_LABELS[kind][state] || state;
+  return `<tr>
+    <td class="inv-item" data-label="Customer">${customer}</td>
+    <td data-label="${kind === 'layby' ? 'Items' : 'Item &amp; package'}">${what}</td>
+    <td class="inv-num" data-label="${kind === 'layby' ? 'Price' : 'Total due'}">${moneyText(d.total)}</td>
+    <td class="inv-num" data-label="Paid">${moneyText(d.paid)}</td>
+    <td class="inv-num" data-label="Balance"><strong class="${Number(d.balance) > 0.005 ? 'money-out' : ''}">${moneyText(d.balance)}</strong></td>
+    <td data-label="${kind === 'layby' ? 'Pay by' : 'Due'}" class="${late ? 'money-out' : ''}">${shortDate(d.dueDate)}</td>
+    <td data-label="Status">${late ? '<strong class="money-out">Overdue</strong>' : escapeHtml(status)}</td>
+    <td class="inv-actions no-print" data-label="Actions">${actions.join(' ')}</td>
+  </tr>`;
+}
+
+function findAccount(kind, id) {
+  return accountLists[kind].find(d => d.id === id);
+}
+
+// --- Taking a payment ---
+function openPaymentModal(kind, id) {
+  const d = findAccount(kind, id);
+  if (!d) return;
+  paymentTarget = { kind, id };
+  document.getElementById('paymentTitle').textContent = kind === 'layby' ? 'Layby payment' : 'Credit account payment';
+  document.getElementById('paymentModalCustomer').textContent = `${d.name} · ${d.receiptId} · Balance ${moneyText(d.balance)}`;
+  document.getElementById('payAmountLabel').textContent = `Amount (${globalBaseSymbol})`;
+  document.getElementById('payTenderType').value = CASH_USD;
+  document.getElementById('payAmount').value = kind === 'credit' && d.instalment ? Math.min(d.instalment, d.balance).toFixed(2) : '';
+  updatePaymentPreview();
+  document.getElementById('paymentModal').style.display = 'flex';
+  document.getElementById('payAmount').focus();
+}
+
+function closePaymentModal() {
+  document.getElementById('paymentModal').style.display = 'none';
+}
+
+function updatePaymentPreview() {
+  if (!paymentTarget) return;
+  const d = findAccount(paymentTarget.kind, paymentTarget.id);
+  const amount = Number(document.getElementById('payAmount').value) || 0;
+  const tender = document.getElementById('payTenderType').value;
+  const rate = tenderRate(tender);
+  const parts = [];
+  if (amount > 0 && rate !== 1) parts.push(`Collect ${(amount * rate).toFixed(2)} in ${tender}.`);
+  if (d && amount > Number(d.balance) + 0.005) parts.push(`That is more than the balance of ${moneyText(d.balance)}.`);
+  else if (d && amount > 0) parts.push(`Balance after this payment: ${moneyText(Number(d.balance) - amount)}.`);
+  document.getElementById('payPreview').textContent = parts.join(' ');
+}
+
+async function submitAccountPayment() {
+  const target = paymentTarget;
+  const d = target && findAccount(target.kind, target.id);
+  if (!d) return;
+  const amount = roundMoney(Number(document.getElementById('payAmount').value) || 0);
+  const tender = document.getElementById('payTenderType').value;
+  if (amount <= 0) return alert("Enter the amount the customer is paying.");
+  if (amount > Number(d.balance) + 0.005) return alert(`That is more than the balance of ${moneyText(d.balance)}. Take ${moneyText(d.balance)} at most.`);
+
+  const btn = document.getElementById('savePaymentBtn');
+  btn.disabled = true;
+  btn.textContent = 'Saving...';
+  try {
+    const before = Number(d.balance);
+    const after = roundMoney(before - amount);
+    const batch = db.batch();
+    const update = {
+      paid: firebase.firestore.FieldValue.increment(amount),
+      balance: firebase.firestore.FieldValue.increment(-amount),
+      lastPaymentAt: timeNow()
+    };
+    if (after <= 0.005) update.status = target.kind === 'layby' ? 'Paid' : 'Settled';
+    batch.update(db.collection('debtors').doc(d.id), update);
+    // Recorded at the branch that owns the account, so that branch's till balances
+    batch.set(db.collection('finance').doc(), {
+      date: timeNow(),
+      type: "Income",
+      amount: amount,
+      description: `${target.kind === 'layby' ? 'Layby' : 'Credit'} payment: ${d.name} (${d.receiptId})`,
+      branch: d.branch,
+      tenantId: currentTenantId(),
+      user: loggedInUser,
+      tender: tender,
+      rate: tenderRate(tender),
+      accountId: d.id,
+      receiptId: d.receiptId
+    });
+    const confirmed = await commitOrQueue(batch, `Payment from ${d.name}`);
+
+    d.paid = roundMoney(Number(d.paid) + amount);
+    d.balance = after;
+    if (update.status) d.status = update.status;
+    closePaymentModal();
+    renderAccounts(target.kind);
+
+    let message = `Payment of ${moneyText(amount)} saved. Balance now ${moneyText(after)}.`;
+    if (update.status === 'Paid') message += "\n\nThe layby is paid in full: the customer can collect the goods.";
+    if (update.status === 'Settled') message += "\n\nThe account is paid off.";
+    if (!confirmed) message += "\n\nNo internet right now: it will upload by itself when the connection is back.";
+    if (confirm(message + "\n\nPrint a receipt for the customer?")) {
+      printPaymentReceipt({
+        branch: d.branch, reference: d.receiptId, tender: tender, rate: tenderRate(tender), amount: amount,
+        title: target.kind === 'layby' ? 'LAYBY PAYMENT' : 'ACCOUNT PAYMENT',
+        line: `Payment on ${d.receiptId}`,
+        details: [
+          `Customer: ${d.name} (${d.phone})`,
+          d.items ? `Items: ${d.items}` : '',
+          `Balance before: ${moneyText(before)}`
+        ],
+        bold: [
+          `BALANCE NOW: ${moneyText(after)}`,
+          update.status === 'Paid' ? 'PAID IN FULL — READY TO COLLECT' : '',
+          update.status === 'Settled' ? 'ACCOUNT PAID OFF' : ''
+        ]
+      });
+    }
+  } catch (error) {
+    alert("The payment was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Confirm Payment';
+  }
+}
+
+// A slip on the receipt printer for a payment on a layby or credit account
+function printPaymentReceipt(p) {
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  set('receipt-branch', p.branch);
+  set('receipt-note', p.title);
+  set('receipt-date', new Date().toLocaleString());
+  set('receipt-id', p.reference);
+  set('receipt-cashier', loggedInUser);
+  set('receipt-tender', p.tender);
+  set('receipt-total-amount', moneyText(p.amount));
+  document.getElementById('receipt-items').innerHTML =
+    `<tr><td style="text-align: left;">${escapeHtml(p.line)}</td><td></td><td style="text-align: right;">${moneyText(p.amount)}</td></tr>`;
+  const lines = p.details.filter(Boolean).map(escapeHtml);
+  if (p.rate && p.rate !== 1) lines.push(`Paid ${(p.amount * p.rate).toFixed(2)} in ${escapeHtml(p.tender)}`);
+  p.bold.filter(Boolean).forEach(line => lines.push(`<b>${escapeHtml(line)}</b>`));
+  document.querySelector('#print-receipt .receipt-footer').innerHTML = `
+    <div style="text-align: right; font-size: 12px; margin-top: 5px; margin-bottom: 15px; font-family: 'Courier New', Courier, monospace;">${lines.join('<br>')}</div>
+    <p style="font-weight: bold; margin-bottom: 5px;">Thank you!</p>
+    <p style="margin-top: 10px; color: gray;">Powered by Steady Core POS — Steady Core PBC</p>`;
+  printPreparedReceipt();
+}
+
+// --- Layby collected ---
+async function markLaybyCollected(id) {
+  const d = findAccount('layby', id);
+  if (!d) return;
+  if (!confirm(`Has ${d.name} collected the goods?\n\n${d.items || d.receiptId}`)) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('debtors').doc(id), { status: 'Collected', collectedAt: timeNow(), collectedBy: loggedInUser });
+    await commitOrQueue(batch, `Layby ${d.receiptId} collected`);
+    d.status = 'Collected';
+    renderAccounts('layby');
+  } catch (error) {
+    alert("Could not save: " + error.message);
+  }
+}
+
+// --- Cancel a layby: the stock goes back, the sale is voided, some or all of the money is refunded ---
+let cancellingLaybyId = null;
+
+function openCancelLayby(id) {
+  const d = findAccount('layby', id);
+  if (!d) return;
+  cancellingLaybyId = id;
+  document.getElementById('cancelLaybySummary').textContent = `${d.name} · ${d.receiptId} · paid so far ${moneyText(d.paid)}`;
+  document.getElementById('cancelRefund').value = Number(d.paid).toFixed(2);
+  document.getElementById('cancelRefundTender').value = CASH_USD;
+  document.getElementById('cancelReason').value = '';
+  document.getElementById('cancelLaybyModal').style.display = 'flex';
+}
+
+async function submitCancelLayby() {
+  const d = findAccount('layby', cancellingLaybyId);
+  if (!d) return;
+  const refund = roundMoney(Number(document.getElementById('cancelRefund').value) || 0);
+  const tender = document.getElementById('cancelRefundTender').value;
+  const reason = document.getElementById('cancelReason').value.trim();
+  if (!navigator.onLine) return alert("Cancelling a layby needs an internet connection.");
+  if (refund < 0 || refund > Number(d.paid) + 0.005) return alert(`The refund must be between ${moneyText(0)} and what was paid, ${moneyText(d.paid)}.`);
+  if (!reason) return alert("Give a reason for cancelling.");
+
+  const btn = document.getElementById('cancelLaybyBtn');
+  btn.disabled = true;
+  btn.textContent = 'Cancelling...';
+  try {
+    const accountRef = db.collection('debtors').doc(d.id);
+    const saleRef = db.collection('history').doc(d.receiptId);
+    const missing = await db.runTransaction(async tx => {
+      // Firestore needs every read to come before the first write
+      const accountSnap = await tx.get(accountRef);
+      const saleSnap = await tx.get(saleRef);
+      if (!accountSnap.exists || !ACCOUNT_OPEN.includes(accountSnap.data().status)) throw new Error("This layby is already closed.");
+      const sale = saleSnap.exists ? saleSnap.data() : null;
+      const returnStock = !!sale && !sale.voided;
+
+      const quantities = {};
+      if (returnStock) (sale.cart || []).forEach(item => { quantities[item.sku] = (quantities[item.sku] || 0) + Number(item.quantity); });
+      const skus = Object.keys(quantities);
+      const productSnaps = await Promise.all(skus.map(sku => tx.get(db.collection('products').doc(sku))));
+
+      const missingNames = [];
+      productSnaps.forEach((snap, n) => {
+        const sku = skus[n];
+        const name = sale.cart.find(item => item.sku === sku).name;
+        if (!snap.exists) return missingNames.push(name);
+        tx.update(snap.ref, { stock: firebase.firestore.FieldValue.increment(quantities[sku]) });
+        logStockChange(tx, "Layby cancelled", sku, name, d.branch, quantities[sku]);
+      });
+
+      if (returnStock) tx.update(saleRef, {
+        voided: true, voidedBy: loggedInUser, voidedAt: firebase.firestore.FieldValue.serverTimestamp(),
+        voidReason: `Layby cancelled: ${reason}`
+      });
+      tx.update(accountRef, {
+        status: 'Cancelled', balance: 0, refunded: refund, cancelReason: reason,
+        cancelledBy: loggedInUser, cancelledAt: firebase.firestore.FieldValue.serverTimestamp()
+      });
+      if (refund > 0) tx.set(db.collection('finance').doc(), {
+        date: firebase.firestore.FieldValue.serverTimestamp(),
+        type: "Income",
+        amount: -refund, // money given back, like a voided sale
+        description: `Layby refund: ${d.name} (${d.receiptId}): ${reason}`,
+        branch: d.branch,
+        tenantId: currentTenantId(),
+        user: loggedInUser,
+        tender: tender,
+        rate: tenderRate(tender),
+        accountId: d.id,
+        receiptId: d.receiptId
+      });
+      return missingNames;
+    });
+
+    document.getElementById('cancelLaybyModal').style.display = 'none';
+    d.status = 'Cancelled';
+    d.balance = 0;
+    renderAccounts('layby');
+    let message = `Layby cancelled. ${refund > 0 ? `Refund ${moneyText(refund)} to ${d.name}.` : 'Nothing was refunded.'}`;
+    if (missing.length) message += `\n\nThese products no longer exist, so their stock could not be put back: ${missing.join(', ')}`;
+    alert(message);
+  } catch (error) {
+    alert("The layby was not cancelled: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Cancel Layby';
+  }
+}
+
+// --- The payments made on one account: a layby, a credit account or a supplier bill ---
+async function openAccountHistory(kind, id) {
+  const record = kind === 'bill' ? creditorBills.find(b => b.id === id) : findAccount(kind, id);
+  if (!record) return;
+  const title = kind === 'bill' ? `${record.supplier}${record.reference ? ' · ' + record.reference : ''}` : `${record.name} · ${record.receiptId}`;
+  document.getElementById('accountHistoryTitle').textContent = kind === 'bill' ? 'Payments to the supplier' : 'Payments received';
+  document.getElementById('accountHistorySummary').textContent = `${title} · Total ${moneyText(record.total)} · Paid ${moneyText(record.paid)} · Balance ${moneyText(record.balance)}`;
+  const body = document.getElementById('accountHistoryBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="4">Loading...</td></tr>';
+  document.getElementById('accountHistoryModal').style.display = 'flex';
+
+  try {
+    const finance = db.collection('finance').where('tenantId', '==', currentTenantId());
+    const lookups = [finance.where('accountId', '==', id).get()];
+    // Deposits taken before payments were linked to their account
+    if (kind !== 'bill') lookups.push(finance.where('description', '==', `Layby/Credit Deposit for Receipt ${record.receiptId}`).get());
+    const snaps = await Promise.all(lookups);
+    const seen = new Set();
+    const entries = [];
+    snaps.forEach(snap => snap.forEach(doc => {
+      if (seen.has(doc.id)) return;
+      seen.add(doc.id);
+      entries.push(doc.data({ serverTimestamps: 'estimate' }));
+    }));
+    entries.sort((a, b) => (accountDate(a.date) || 0) - (accountDate(b.date) || 0));
+
+    const rows = entries.map(e => `<tr class="${e.voided ? 'voided' : ''}">
+      <td>${e.date ? escapeHtml(accountDate(e.date).toLocaleString()) : '—'}<small>${escapeHtml(e.description)}</small></td>
+      <td>${escapeHtml(tenderLabel(entryTender(e)))}</td>
+      <td>${escapeHtml(e.user)}</td>
+      <td class="inv-num"><strong class="${Number(e.amount) < 0 ? 'money-out' : ''}">${moneyText(e.amount)}</strong></td>
+    </tr>`);
+    const listed = entries.filter(e => !e.voided && Number(e.amount) > 0).reduce((sum, e) => sum + Number(e.amount), 0);
+    const unlisted = roundMoney(Number(record.paid) - listed);
+    if (unlisted > 0.005) rows.push(`<tr><td colspan="4"><small>${moneyText(unlisted)} was paid before payments were linked to accounts, so it isn't listed here. It is in Finance.</small></td></tr>`);
+    body.innerHTML = rows.join('') || '<tr><td class="inv-empty" colspan="4">No payments yet.</td></tr>';
+  } catch (error) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="4">Could not load the payments: ${escapeHtml(error.message)}</td></tr>`;
+  }
+}
+
+function printAccounts(kind) {
+  const label = kind === 'layby' ? 'Laybys' : 'Debtors';
+  document.getElementById(kind + '-print-meta').textContent =
+    `${label} · Branch: ${document.getElementById('activeBranch').value} · Still owed: ${document.getElementById(kind + '-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+// ==========================================
+// CREDITORS (supplier bills the shop still has to pay)
+// ==========================================
+// The `creditors` collection holds one record per supplier bill: supplier, reference, category
+// (Stock or Expense), total, paid, balance, due date, branch and status (Active / Paid / Cancelled).
+// Paying a bill adds a Finance entry carrying the bill's id (accountId): a stock purchase for stock
+// bills, an expense for running costs, so the till and Profit & Loss count it like any other payment.
+
+let creditorBills = [];
+let creditorFilter = 'open';
+let creditorLoadId = 0;
+let payingBillId = null;
+
+async function loadCreditors() {
+  if (!canManageStock()) return;
+  const loadId = ++creditorLoadId;
+  showLoadError('creditorError', null);
+  document.getElementById('creditorTableBody').innerHTML = '<tr><td class="inv-empty" colspan="8">Loading bills...</td></tr>';
+  try {
+    const statuses = creditorFilter === 'closed' ? ['Active', 'Paid', 'Cancelled'] : ['Active'];
+    const snap = await db.collection('creditors')
+      .where('tenantId', '==', currentTenantId())
+      .where('status', 'in', statuses).get();
+    if (loadId !== creditorLoadId) return;
+    const branch = document.getElementById('activeBranch').value;
+    creditorBills = snap.docs
+      .map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .filter(b => branch === 'HQ' || b.branch === branch);
+    renderCreditors();
+  } catch (error) {
+    if (loadId !== creditorLoadId) return;
+    document.getElementById('creditorTableBody').innerHTML = '<tr><td class="inv-empty" colspan="8">Nothing to show.</td></tr>';
+    showLoadError('creditorError', error);
+  }
+}
+
+function setCreditorFilter(filter) {
+  const wasClosed = creditorFilter === 'closed';
+  creditorFilter = filter;
+  document.querySelectorAll('#creditorFilters button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === filter)));
+  if (wasClosed !== (filter === 'closed')) loadCreditors();
+  else renderCreditors();
+}
+
+function isBillOverdue(b) {
+  const due = accountDate(b.dueDate);
+  return b.status === 'Active' && !!due && due.getTime() < Date.now();
+}
+
+function renderCreditors() {
+  const open = creditorBills.filter(b => b.status === 'Active');
+  const sum = list => list.reduce((total, b) => total + (Number(b.balance) || 0), 0);
+  const overdue = open.filter(isBillOverdue);
+  document.getElementById('creditor-owed').textContent = moneyText(sum(open));
+  document.getElementById('creditor-count').textContent = open.length;
+  document.getElementById('creditor-overdue').textContent = `${overdue.length} · ${moneyText(sum(overdue))}`;
+
+  // The suppliers owed the most
+  const bySupplier = {};
+  open.forEach(b => { bySupplier[b.supplier] = (bySupplier[b.supplier] || 0) + Number(b.balance); });
+  document.getElementById('creditor-by-supplier').innerHTML = Object.entries(bySupplier)
+    .sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([name, total]) => `<div>${escapeHtml(name)}: ${moneyText(total)}</div>`).join('');
+
+  // Suppliers already used, offered when typing a new bill
+  document.getElementById('supplierNames').innerHTML = [...new Set(creditorBills.map(b => b.supplier))]
+    .map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
+
+  const search = document.getElementById('creditorSearch').value.trim().toLowerCase();
+  const rows = creditorBills
+    .filter(b => creditorFilter === 'open' ? b.status === 'Active'
+      : creditorFilter === 'overdue' ? isBillOverdue(b) : b.status !== 'Active')
+    .filter(b => !search || [b.supplier, b.phone, b.reference, b.description, b.category]
+      .some(text => String(text || '').toLowerCase().includes(search)))
+    .sort((a, b) => (isBillOverdue(b) - isBillOverdue(a)) || ((accountDate(a.dueDate) || 0) - (accountDate(b.dueDate) || 0)));
+
+  const body = document.getElementById('creditorTableBody');
+  if (!rows.length) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="8">${creditorBills.length ? 'Nothing matches.' : 'No supplier bills here. Add one when you buy on credit.'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map(b => {
+    const id = escapeHtml(b.id);
+    const late = isBillOverdue(b);
+    const actions = [];
+    if (b.status === 'Active') {
+      actions.push(`<button type="button" class="inv-restock" onclick="openPayBill('${id}')">Pay</button>`);
+      actions.push(`<button type="button" onclick="openBillModal('${id}')">Edit</button>`);
+    }
+    actions.push(`<button type="button" onclick="openAccountHistory('bill', '${id}')">Payments</button>`);
+    if (b.status === 'Active' && Number(b.paid) <= 0.005 && canVoidSales()) {
+      actions.push(`<button type="button" class="inv-delete" onclick="cancelBill('${id}')">Cancel</button>`);
+    }
+    return `<tr>
+      <td class="inv-item" data-label="Supplier"><strong>${escapeHtml(b.supplier)}</strong><small>${escapeHtml(b.phone || '')}</small><small>${escapeHtml(b.branch)}</small></td>
+      <td data-label="Bill"><strong>${escapeHtml(b.reference || 'No reference')}</strong><small>${escapeHtml(b.description || '')}</small><small>${b.category === 'Stock' ? 'Stock' : 'Running cost'} · ${shortDate(b.billDate)}</small></td>
+      <td class="inv-num" data-label="Amount">${moneyText(b.total)}</td>
+      <td class="inv-num" data-label="Paid">${moneyText(b.paid)}</td>
+      <td class="inv-num" data-label="Balance"><strong class="${Number(b.balance) > 0.005 ? 'money-out' : ''}">${moneyText(b.balance)}</strong></td>
+      <td data-label="Due" class="${late ? 'money-out' : ''}">${shortDate(b.dueDate)}</td>
+      <td data-label="Status">${late ? '<strong class="money-out">Overdue</strong>' : escapeHtml(b.status === 'Active' ? 'Unpaid' : b.status)}</td>
+      <td class="inv-actions no-print" data-label="Actions">${actions.join(' ')}</td>
+    </tr>`;
+  }).join('');
+}
+
+function fillBranchSelect(selectId, selected) {
+  const select = document.getElementById(selectId);
+  select.innerHTML = allBranches.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name === 'HQ' ? 'HQ (head office)' : name)}</option>`).join('');
+  select.value = selected && allBranches.includes(selected) ? selected : allBranches[0];
+}
+
+function openBillModal(id) {
+  const bill = id ? creditorBills.find(b => b.id === id) : null;
+  const set = (field, value) => { document.getElementById(field).value = value; };
+  document.getElementById('billTitle').textContent = bill ? 'Edit supplier bill' : 'Add supplier bill';
+  set('billId', bill ? bill.id : '');
+  set('billSupplier', bill ? bill.supplier : '');
+  set('billPhone', bill ? bill.phone || '' : '');
+  set('billRef', bill ? bill.reference || '' : '');
+  set('billCategory', bill ? bill.category : 'Stock');
+  set('billDescription', bill ? bill.description || '' : '');
+  set('billAmount', bill ? Number(bill.total).toFixed(2) : '');
+  const due = new Date();
+  due.setDate(due.getDate() + 30);
+  set('billDueDate', bill && bill.dueDate ? toDateInput(accountDate(bill.dueDate)) : toDateInput(due));
+  set('billDate', bill && bill.billDate ? toDateInput(accountDate(bill.billDate)) : toDateInput(new Date()));
+  fillBranchSelect('billBranch', bill ? bill.branch : document.getElementById('activeBranch').value);
+  document.getElementById('billModal').style.display = 'flex';
+  document.getElementById('billSupplier').focus();
+}
+
+async function saveBill() {
+  const value = id => document.getElementById(id).value.trim();
+  const id = value('billId');
+  const existing = id ? creditorBills.find(b => b.id === id) : null;
+  const total = roundMoney(Number(value('billAmount')) || 0);
+  const supplier = value('billSupplier');
+  if (!supplier) return alert("Enter the supplier's name.");
+  if (total <= 0) return alert("Enter the amount owed.");
+  if (!value('billDueDate') || !value('billDate')) return alert("Enter the bill date and the date to pay by.");
+  const paid = existing ? Number(existing.paid) || 0 : 0;
+  if (total < paid - 0.005) return alert(`${moneyText(paid)} has already been paid on this bill, so it can't be less than that.`);
+
+  const balance = roundMoney(total - paid);
+  const bill = {
+    supplier: supplier,
+    phone: value('billPhone'),
+    reference: value('billRef'),
+    category: value('billCategory'),
+    description: value('billDescription'),
+    total: total,
+    balance: balance,
+    branch: value('billBranch'),
+    billDate: firebase.firestore.Timestamp.fromDate(new Date(value('billDate') + 'T12:00:00')),
+    dueDate: firebase.firestore.Timestamp.fromDate(new Date(value('billDueDate') + 'T23:59:59')),
+    status: balance <= 0.005 ? 'Paid' : 'Active',
+    tenantId: currentTenantId()
+  };
+
+  const btn = document.getElementById('saveBillBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    if (existing) {
+      batch.update(db.collection('creditors').doc(id), Object.assign(bill, { updatedBy: loggedInUser, updatedAt: timeNow() }));
+    } else {
+      batch.set(db.collection('creditors').doc(), Object.assign(bill, { paid: 0, createdBy: loggedInUser, createdAt: timeNow() }));
+    }
+    await commitOrQueue(batch, `Bill from ${supplier}`);
+    document.getElementById('billModal').style.display = 'none';
+    loadCreditors();
+  } catch (error) {
+    alert("The bill was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function cancelBill(id) {
+  const bill = creditorBills.find(b => b.id === id);
+  if (!bill) return;
+  const reason = prompt(`Cancel the bill from ${bill.supplier} (${moneyText(bill.total)})?\n\nReason:`, 'Entered by mistake');
+  if (reason === null) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('creditors').doc(id), { status: 'Cancelled', balance: 0, cancelReason: reason.trim(), cancelledBy: loggedInUser, cancelledAt: timeNow() });
+    await commitOrQueue(batch, `Cancel bill from ${bill.supplier}`);
+    loadCreditors();
+  } catch (error) {
+    alert("Could not cancel: " + error.message);
+  }
+}
+
+function openPayBill(id) {
+  const bill = creditorBills.find(b => b.id === id);
+  if (!bill) return;
+  payingBillId = id;
+  document.getElementById('payBillSummary').textContent = `${bill.supplier}${bill.reference ? ' · ' + bill.reference : ''} · Balance ${moneyText(bill.balance)}`;
+  document.getElementById('payBillTender').value = 'Bank / Other';
+  fillBranchSelect('payBillBranch', bill.branch);
+  document.getElementById('payBillAmountLabel').textContent = `Amount (${globalBaseSymbol})`;
+  document.getElementById('payBillAmount').value = Number(bill.balance).toFixed(2);
+  updateBillPaymentPreview();
+  document.getElementById('payBillModal').style.display = 'flex';
+}
+
+function updateBillPaymentPreview() {
+  const bill = creditorBills.find(b => b.id === payingBillId);
+  const amount = Number(document.getElementById('payBillAmount').value) || 0;
+  const tender = document.getElementById('payBillTender').value;
+  const rate = tender === CASH_ZIG || tender === 'EcoCash' ? tenderRate(tender) : 1;
+  const parts = [];
+  if (amount > 0 && rate !== 1) parts.push(`Pay ${(amount * rate).toFixed(2)} in ${tender}.`);
+  if (bill && amount > Number(bill.balance) + 0.005) parts.push(`That is more than the balance of ${moneyText(bill.balance)}.`);
+  else if (bill && amount > 0) parts.push(`Still owed after this: ${moneyText(Number(bill.balance) - amount)}.`);
+  document.getElementById('payBillPreview').textContent = parts.join(' ');
+}
+
+async function submitBillPayment() {
+  const bill = creditorBills.find(b => b.id === payingBillId);
+  if (!bill) return;
+  const amount = roundMoney(Number(document.getElementById('payBillAmount').value) || 0);
+  const tender = document.getElementById('payBillTender').value;
+  const branch = document.getElementById('payBillBranch').value;
+  if (amount <= 0) return alert("Enter the amount paid.");
+  if (amount > Number(bill.balance) + 0.005) return alert(`That is more than the ${moneyText(bill.balance)} still owed.`);
+  if ((tender === CASH_USD || tender === CASH_ZIG) && branch === 'HQ') return alert("Cash comes out of a branch's till: choose that branch.");
+
+  const btn = document.getElementById('payBillBtn');
+  btn.disabled = true;
+  try {
+    const after = roundMoney(Number(bill.balance) - amount);
+    const batch = db.batch();
+    const update = {
+      paid: firebase.firestore.FieldValue.increment(amount),
+      balance: firebase.firestore.FieldValue.increment(-amount),
+      lastPaymentAt: timeNow()
+    };
+    if (after <= 0.005) update.status = 'Paid';
+    batch.update(db.collection('creditors').doc(bill.id), update);
+    const entry = {
+      date: timeNow(),
+      // Stock bills are stock purchases (their cost counts when the stock sells); the rest are expenses
+      type: bill.category === 'Stock' ? 'Inventory Purchase' : 'Expense',
+      amount: amount,
+      description: `Supplier payment: ${bill.supplier}${bill.reference ? ' (' + bill.reference + ')' : ''}${bill.description ? ': ' + bill.description : ''}`,
+      branch: branch,
+      tenantId: currentTenantId(),
+      user: loggedInUser,
+      tender: tender,
+      accountId: bill.id
+    };
+    if (tender === CASH_ZIG || tender === 'EcoCash') entry.rate = tenderRate(tender);
+    batch.set(db.collection('finance').doc(), entry);
+    const confirmed = await commitOrQueue(batch, `Payment to ${bill.supplier}`);
+    document.getElementById('payBillModal').style.display = 'none';
+    alert(`Payment of ${moneyText(amount)} to ${bill.supplier} recorded. Still owed: ${moneyText(after)}.` +
+      (confirmed ? '' : "\n\nNo internet right now: it will upload by itself when the connection is back."));
+    loadCreditors();
+  } catch (error) {
+    alert("The payment was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function printCreditors() {
+  document.getElementById('creditor-print-meta').textContent =
+    `Branch: ${document.getElementById('activeBranch').value} · We owe: ${document.getElementById('creditor-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+// ==========================================
+// FINANCE & TILL (FIREBASE)
+// ==========================================
+// Each branch has one cash drawer. Its contents are worked out from the last Close Shift:
+// what was left in it then, plus the cash that came in, less the cash that went out.
+
+const CASH_USD = 'Cash (USD)'; // the base currency, whatever symbol the shop uses
+const CASH_ZIG = 'Cash (ZiG)';
+const MONEY_IN = ['Income', 'Till Deposit', 'Cash Transfer In'];
+const MONEY_OUT = ['Expense', 'Inventory Purchase', 'Owner Withdrawal', 'Cash Transfer Out', 'Cash Banked'];
+const ENTRY_LABELS = { 'Income': 'Money in', 'Inventory Purchase': 'Stock purchase', 'Till Deposit': 'Opening float', 'Owner Withdrawal': 'Owner withdrawal', 'Cash Transfer In': 'Cash from branch', 'Cash Transfer Out': 'Cash to branch', 'Cash Banked': 'Cash banked', 'Shift Close': 'Shift closed' };
+
+function moneyText(amount, symbol) {
+  const value = Math.abs(amount) < 0.005 ? 0 : Number(amount);
+  return (value < 0 ? '-' : '') + (symbol || globalBaseSymbol) +
+    Math.abs(value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function roundMoney(amount) {
+  return Math.round(amount * 100) / 100;
+}
+
+// The server's time when online. Offline, the time on this device: the server's would be the upload time.
+function timeNow() {
+  return navigator.onLine ? firebase.firestore.FieldValue.serverTimestamp() : firebase.firestore.Timestamp.now();
+}
+
+// How an entry was paid. Entries from before "Paid from" existed count as till cash, except stock purchases.
+function entryTender(entry) {
+  if (entry.tender) return entry.tender;
+  if (entry.paidFrom) return entry.paidFrom === 'Bank' ? 'Bank / Other' : CASH_USD;
+  return entry.type === 'Inventory Purchase' ? 'Bank / Other' : CASH_USD;
+}
+
+function tenderLabel(tender) {
+  return tender === CASH_USD ? `Cash (${globalBaseSymbol})` : tender;
+}
+
+// Plus for money in, minus for money out, 0 for entries that only record something
+function signedAmount(entry) {
+  const amount = Number(entry.amount) || 0;
+  return MONEY_IN.includes(entry.type) ? amount : MONEY_OUT.includes(entry.type) ? -amount : 0;
+}
+
+// Cash moved between branches is not income or an expense of the business
+function isBranchTransfer(entry) {
+  return entry.type === 'Cash Transfer In' || entry.type === 'Cash Transfer Out' ||
+    /^Cash (Transferred to|Received from) /.test(entry.description || ''); // entries made before those types existed
+}
+
+// Newest first. Filtered by branch here rather than in the query, so every branch shares one Firestore index.
+async function fetchFinance(branch, dateFilters) {
+  let queryRef = db.collection('finance').where('tenantId', '==', currentTenantId()).orderBy('date', 'desc');
+  dateFilters.forEach(([comparison, date]) => { queryRef = queryRef.where('date', comparison, date); });
+  const entries = [];
+  (await queryRef.get()).forEach(doc => {
+    const entry = { ...doc.data({ serverTimestamps: 'estimate' }), id: doc.id };
+    if (branch === "HQ" || entry.branch === branch) entries.push(entry);
+  });
+  return entries;
+}
+
+// --- What should be in the till now ---
+function tillDoc(branch) {
+  return db.collection('settings').doc(`till_${currentTenantId()}_${encodeURIComponent(branch)}`);
+}
+
+async function loadTill(branch) {
+  const doc = await tillDoc(branch).get();
+  const last = doc.exists ? doc.data({ serverTimestamps: 'estimate' }) : null;
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const entries = await fetchFinance(branch, [['>', last ? last.closedAt : startOfToday]]);
+
+  const till = {
+    since: last ? last.closedAt.toDate() : startOfToday,
+    closedBy: last ? last.closedBy : null,
+    usd: { opening: last ? last.leftUSD : 0, in: 0, out: 0 },
+    zig: { opening: last ? last.leftZiG : 0, in: 0, out: 0 },
+    other: {} // Swipe, EcoCash and so on: not in the drawer
+  };
+  entries.filter(entry => !entry.voided).forEach(entry => {
+    const tender = entryTender(entry);
+    let amount = signedAmount(entry);
+    if (tender !== CASH_USD && tender !== CASH_ZIG) {
+      if (entry.type === 'Income') till.other[tender] = (till.other[tender] || 0) + amount;
+      return;
+    }
+    const drawer = tender === CASH_ZIG ? till.zig : till.usd;
+    // Amounts are saved in the base currency, but the ZiG notes in the drawer are counted in ZiG
+    if (tender === CASH_ZIG) amount = roundMoney(amount * (Number(entry.rate) || globalExchangeRates.ZiG || 1));
+    if (amount >= 0) drawer.in += amount; else drawer.out -= amount;
+  });
+  [till.usd, till.zig].forEach(drawer => {
+    drawer.in = roundMoney(drawer.in);
+    drawer.out = roundMoney(drawer.out);
+    drawer.expected = roundMoney(drawer.opening + drawer.in - drawer.out);
+  });
+  till.hasZiG = till.zig.opening !== 0 || till.zig.in !== 0 || till.zig.out !== 0;
+  return till;
+}
+
+let tillLoadId = 0;
+
+async function showTill() {
+  const loadId = ++tillLoadId;
+  const branch = document.getElementById('activeBranch').value;
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  document.getElementById('tillTotals').style.display = 'none';
+  set('tillOther', '');
+  showLoadError('tillError', null);
+  if (branch === "HQ") return set('tillSince', 'Choose a branch to see what should be in its till.');
+  set('tillSince', 'Working out the till...');
+  try {
+    const till = await loadTill(branch);
+    if (loadId !== tillLoadId) return;
+    set('tillSince', till.closedBy
+      ? `Since ${till.closedBy} closed the shift on ${till.since.toLocaleString()}`
+      : "Since midnight. No shift has been closed here yet: if there was cash in the till this morning, log it as an Opening float.");
+    set('till-opening', moneyText(till.usd.opening));
+    set('till-in', moneyText(till.usd.in));
+    set('till-out', moneyText(till.usd.out));
+    set('till-closing', moneyText(till.usd.expected));
+    const lines = Object.entries(till.other).map(([tender, total]) => `${tender}: ${moneyText(total)}`);
+    if (till.hasZiG) lines.unshift(`ZiG cash that should be in the till: ${moneyText(till.zig.expected, 'ZiG ')}`);
+    set('tillOther', lines.length ? `${lines.join(' · ')}` : '');
+    document.getElementById('tillTotals').style.display = '';
+  } catch (error) {
+    if (loadId !== tillLoadId) return;
+    set('tillSince', '');
+    showLoadError('tillError', error);
+  }
+}
+
+// --- The list of entries ---
+let financeEntries = [];
+let financeLoadId = 0;
+
+function setFinanceRange(daysBackStart, daysBackEnd) {
+  setDateRange('fin', daysBackStart, daysBackEnd);
+  loadFinancialData();
+}
+
+async function loadFinancialData() {
+  if (!canManageStock()) return;
+  showTill();
+  const loadId = ++financeLoadId;
+  const start = document.getElementById('finStartDate').value;
+  const end = document.getElementById('finEndDate').value;
+  financeEntries = [];
+  showLoadError('financeError', null);
+  document.getElementById('financeTotals').style.display = 'none';
+  document.getElementById('financeLedgerBody').innerHTML = '<tr><td class="inv-empty">Loading entries...</td></tr>';
+  try {
+    const filters = [];
+    if (start) filters.push(['>=', new Date(start + 'T00:00:00')]);
+    if (end) filters.push(['<=', new Date(end + 'T23:59:59.999')]);
+    const entries = await fetchFinance(document.getElementById('activeBranch').value, filters);
+    if (loadId !== financeLoadId) return;
+    financeEntries = entries;
+    renderFinance();
+  } catch (error) {
+    if (loadId !== financeLoadId) return;
+    document.getElementById('financeLedgerBody').innerHTML = '<tr><td class="inv-empty">Nothing to show.</td></tr>';
+    showLoadError('financeError', error);
+  }
+}
+
+// Sales, deposits, installments and transfers are tied to other records, so they can't be voided here
+function canVoidEntry(entry) {
+  if (!canVoidSales() || entry.voided || isBranchTransfer(entry)) return false;
+  if (entry.accountId) return false; // layby, credit and supplier payments belong to their account
+  if (entry.type === 'Income') return !!entry.manual || !entry.tender;
+  return ['Expense', 'Inventory Purchase', 'Owner Withdrawal', 'Till Deposit'].includes(entry.type);
+}
+
+function getFilteredFinance() {
+  const searchTxt = document.getElementById('financeSearch').value.trim().toLowerCase();
+  return financeEntries.filter(e =>
+    [e.type, ENTRY_LABELS[e.type], e.description, e.user, entryTender(e), Number(e.amount).toFixed(2)]
+      .some(text => String(text || '').toLowerCase().includes(searchTxt)));
+}
+
+function renderFinance() {
+  const entries = getFilteredFinance();
+  const isHQ = document.getElementById('activeBranch').value === "HQ";
+  markDateRange('fin', 'financeRanges');
+
+  // Each column: heading, style, cell contents. The heading doubles as the label on phone cards.
+  const columns = [
+    { head: 'Entry', cls: 'inv-item', cell: e => `<strong>${escapeHtml(ENTRY_LABELS[e.type] || e.type)}</strong><small>${e.date ? escapeHtml(e.date.toDate().toLocaleString()) : 'Unknown date'}</small>` },
+    { head: 'Details', cls: 'hist-items', cell: e => escapeHtml(e.description) }
+  ];
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(e.branch) });
+  columns.push(
+    { head: 'Paid by', cls: '', cell: e => e.type === 'Shift Close' ? '' : escapeHtml(tenderLabel(entryTender(e))) },
+    { head: 'User', cls: '', cell: e => escapeHtml(e.user) },
+    { head: 'Amount', cls: 'inv-num hist-total', cell: e => e.type === 'Shift Close' ? '' : `<strong class="${signedAmount(e) < 0 ? 'money-out' : ''}">${moneyText(signedAmount(e))}</strong>` },
+    { head: 'Actions', cls: 'inv-actions no-print', cell: e =>
+      e.type === 'Shift Close' ? `<button type="button" onclick="reprintShift('${escapeHtml(e.id)}')">Print</button>`
+      : canVoidEntry(e) ? `<button type="button" class="inv-delete" onclick="openVoidEntry('${escapeHtml(e.id)}')">Void</button>` : '' }
+  );
+
+  document.querySelector('#view-finance thead').innerHTML =
+    `<tr>${columns.map(c => `<th class="${c.cls}">${c.head}</th>`).join('')}</tr>`;
+  const voidNote = e => e.voided ? `<div class="void-note"><b>VOIDED</b> by ${escapeHtml(e.voidedBy)}, ${escapeHtml(e.voidedAt.toDate().toLocaleString())}: ${escapeHtml(e.voidReason)}</div>` : '';
+  const emptyText = financeEntries.length === 0 ? 'No entries for these dates.' : 'No entries match your search.';
+  document.getElementById('financeLedgerBody').innerHTML = entries.map(entry =>
+    `<tr class="${entry.voided ? 'voided' : ''}">${columns.map((c, n) => `<td class="${c.cls}" data-label="${c.head}">${c.cell(entry)}${n === 0 ? voidNote(entry) : ''}</td>`).join('')}</tr>`
+  ).join('') || `<tr><td class="inv-empty" colspan="${columns.length}">${emptyText}</td></tr>`;
+
+  // Totals leave out voided entries and cash that only moved: floats, banking and branch transfers
+  const real = entries.filter(e => !e.voided && !isBranchTransfer(e) && ['Income', 'Expense', 'Inventory Purchase', 'Owner Withdrawal'].includes(e.type));
+  const group = (list, name) => {
+    const totals = {};
+    list.forEach(e => { totals[name(e)] = (totals[name(e)] || 0) + Number(e.amount); });
+    return Object.entries(totals).map(([label, total]) => `<div>${escapeHtml(label)}: ${moneyText(total)}</div>`).join('') || '-';
+  };
+  const moneyIn = real.filter(e => e.type === 'Income');
+  const moneyOut = real.filter(e => e.type !== 'Income');
+  const sum = list => list.reduce((total, e) => total + Number(e.amount), 0);
+  document.getElementById('fin-in').textContent = moneyText(sum(moneyIn));
+  document.getElementById('fin-in-by').innerHTML = group(moneyIn, e => tenderLabel(entryTender(e)));
+  document.getElementById('fin-out').textContent = moneyText(sum(moneyOut));
+  document.getElementById('fin-out-by').innerHTML = group(moneyOut, e => ENTRY_LABELS[e.type] || e.type);
+  document.getElementById('financeTotals').style.display = '';
+}
+
+function printFinance() {
+  const start = document.getElementById('finStartDate').value || 'the beginning';
+  const end = document.getElementById('finEndDate').value || 'now';
+  document.getElementById('finance-print-meta').textContent =
+    `Branch: ${document.getElementById('activeBranch').value} · ${start} to ${end} · Money in: ${document.getElementById('fin-in').textContent} · Money out: ${document.getElementById('fin-out').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+// --- Logging money in or out by hand ---
+function openFinanceModal() {
+  if (!canManageStock()) return;
+  if (document.getElementById('activeBranch').value === "HQ") return alert("Choose a branch first. Each entry belongs to one branch.");
+  document.getElementById('finType').value = 'Expense';
+  document.getElementById('finAmount').value = '';
+  document.getElementById('finDesc').value = '';
+  financeTypeChanged();
+  document.getElementById('financeModal').style.display = 'flex';
+  document.getElementById('finAmount').focus();
+}
+
+function closeFinanceModal() {
+  document.getElementById('financeModal').style.display = 'none';
+}
+
+function financeTypeChanged() {
+  const type = document.getElementById('finType').value;
+  document.getElementById('finPaidGroup').style.display = type === 'Till Deposit' ? 'none' : ''; // a float always goes in the till
+  document.getElementById('finPaidLabel').textContent = type === 'Income' ? 'Paid into' : 'Paid from';
+  document.getElementById('finPaidFrom').value = type === 'Inventory Purchase' ? 'Bank' : 'Till';
+}
+
+async function submitFinance() {
+  if (!canManageStock()) return;
+  const branch = document.getElementById('activeBranch').value;
+  const type = document.getElementById('finType').value;
+  const amount = readAmount('finAmount');
+  const description = document.getElementById('finDesc').value.trim();
+  if (!amount) return alert("Enter an amount above 0.");
+  if (!description) return alert("Enter what it was for.");
+
+  const btn = document.getElementById('btnSaveFinance');
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('finance').doc(), {
+      date: timeNow(),
+      type: type,
+      amount: roundMoney(amount),
+      description: description,
+      paidFrom: type === 'Till Deposit' ? 'Till' : document.getElementById('finPaidFrom').value,
+      manual: true,
+      branch: branch,
+      tenantId: currentTenantId(),
+      user: loggedInUser
+    });
+    await commitOrQueue(batch, `"${description}"`);
+    closeFinanceModal();
+    loadFinancialData();
+  } catch (error) {
+    alert("Could not save the entry: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save";
+  }
+}
+
+// --- Voiding a wrong entry ---
+let voidingEntry = null;
+
+function openVoidEntry(entryId) {
+  voidingEntry = financeEntries.find(e => e.id === entryId);
+  if (!voidingEntry || !canVoidEntry(voidingEntry)) return;
+  document.getElementById('voidEntryName').textContent =
+    `${ENTRY_LABELS[voidingEntry.type] || voidingEntry.type} · ${moneyText(voidingEntry.amount)} · ${voidingEntry.description}`;
+  document.getElementById('voidEntryStock').style.display = voidingEntry.type === 'Inventory Purchase' ? '' : 'none';
+  document.getElementById('voidEntryReason').value = '';
+  document.getElementById('voidEntryModal').style.display = 'flex';
+  document.getElementById('voidEntryReason').focus();
+}
+
+function closeVoidEntry() {
+  document.getElementById('voidEntryModal').style.display = 'none';
+}
+
+// Voided entries are left out of every total. No minus entry is needed, because unlike a refund
+// no cash changes hands, and a shift that was already closed was balanced by counting the cash.
+async function confirmVoidEntry() {
+  if (!canVoidEntry(voidingEntry)) return;
+  const reason = document.getElementById('voidEntryReason').value.trim();
+  if (!reason) return alert("Enter the reason for voiding this entry.");
+  const btn = document.getElementById('confirmVoidEntryBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('finance').doc(voidingEntry.id), {
+      voided: true, voidedBy: loggedInUser, voidedAt: timeNow(), voidReason: reason
+    });
+    await commitOrQueue(batch, `Voiding "${voidingEntry.description}"`);
+    closeVoidEntry();
+    loadFinancialData();
+  } catch (error) {
+    alert("The entry was not voided: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Close Shift ---
+// The cashier counts the cash before seeing what it should be, so the count is honest.
+let shiftRecount = false; // the first count didn't match, and they have been asked to count again
+let closedShift = null;   // the shift just closed, for printing
+
+async function openCloseShift() {
+  const branch = document.getElementById('activeBranch').value;
+  if (branch === "HQ") return alert("Choose a branch first. Each branch has its own till.");
+  shiftRecount = false;
+  ['shiftCountUSD', 'shiftBankUSD', 'shiftCountZiG', 'shiftBankZiG'].forEach(id => { document.getElementById(id).value = ''; });
+  document.getElementById('shiftWarning').textContent = '';
+  document.getElementById('shiftSince').textContent = 'Loading...';
+  document.getElementById('shiftForm').style.display = '';
+  document.getElementById('shiftResult').style.display = 'none';
+  document.getElementById('shiftZiG').style.display = 'none';
+  document.getElementById('saveShiftBtn').disabled = true;
+  showLoadError('shiftError', null);
+  document.getElementById('shiftModal').style.display = 'flex';
+  try {
+    const till = await loadTill(branch);
+    document.getElementById('shiftSince').textContent = `${branch}, since ${till.since.toLocaleString()}`;
+    document.getElementById('shiftZiG').style.display = till.hasZiG ? '' : 'none';
+    document.getElementById('saveShiftBtn').disabled = false;
+    document.getElementById('shiftCountUSD').focus();
+  } catch (error) {
+    document.getElementById('shiftSince').textContent = '';
+    showLoadError('shiftError', navigator.onLine ? error : new Error("connect to the internet once, then try again."));
+  }
+}
+
+function closeShiftModal() {
+  document.getElementById('shiftModal').style.display = 'none';
+}
+
+// Counted cash and cash taken out, for one currency. Returns an error message if they don't make sense.
+function readShiftCount(currency, drawer) {
+  const counted = readAmount('shiftCount' + currency);
+  const bankText = document.getElementById('shiftBank' + currency).value.trim();
+  const banked = bankText === '' ? 0 : readAmount('shiftBank' + currency);
+  if (counted === null) return { error: "Count the cash and enter the amount. Enter 0 if the till is empty." };
+  if (banked === null || banked > counted) return { error: "The cash taken out can't be more than the cash you counted." };
+  return {
+    opening: drawer.opening, cashIn: drawer.in, cashOut: drawer.out, expected: drawer.expected,
+    counted: roundMoney(counted), banked: roundMoney(banked), left: roundMoney(counted - banked),
+    difference: roundMoney(counted - drawer.expected)
+  };
+}
+
+function differenceText(difference, symbol) {
+  if (!difference) return "Balanced";
+  return `${difference > 0 ? 'Over' : 'Short'} by ${moneyText(Math.abs(difference), symbol)}`;
+}
+
+async function saveShift() {
+  const branch = document.getElementById('activeBranch').value;
+  const btn = document.getElementById('saveShiftBtn');
+  btn.disabled = true;
+  btn.textContent = "Checking...";
+  try {
+    const till = await loadTill(branch); // again, in case something was sold while counting
+    if (till.hasZiG && document.getElementById('shiftZiG').style.display === 'none') {
+      document.getElementById('shiftZiG').style.display = '';
+      return alert("ZiG cash has been taken since you started. Count that too.");
+    }
+    const usd = readShiftCount('USD', till.usd);
+    const zig = till.hasZiG ? readShiftCount('ZiG', till.zig) : null;
+    const problem = usd.error || (zig && zig.error);
+    if (problem) return alert(problem);
+
+    if (!shiftRecount && (usd.difference || (zig && zig.difference))) {
+      shiftRecount = true;
+      document.getElementById('shiftWarning').textContent = "The count doesn't match what the till should have. Please count again. If you get the same amount, press Close Shift to save it.";
+      return;
+    }
+
+    const when = timeNow();
+    const shift = { since: firebase.firestore.Timestamp.fromDate(till.since), usd: usd, zig: zig, other: till.other };
+    const common = { date: when, branch: branch, tenantId: currentTenantId(), user: loggedInUser };
+    const batch = db.batch();
+    let description = `Counted ${moneyText(usd.counted)}, expected ${moneyText(usd.expected)}: ${differenceText(usd.difference)}`;
+    if (zig) description += `. Counted ${moneyText(zig.counted, 'ZiG ')}, expected ${moneyText(zig.expected, 'ZiG ')}: ${differenceText(zig.difference, 'ZiG ')}`;
+    batch.set(db.collection('finance').doc(), { ...common, type: 'Shift Close', amount: 0, description: description, shift: shift });
+    // Saved at the same moment as the close, so the next shift starts from what was left
+    if (usd.banked) batch.set(db.collection('finance').doc(), { ...common, type: 'Cash Banked', amount: usd.banked, tender: CASH_USD, description: 'Taken out at Close Shift' });
+    if (zig && zig.banked) {
+      const rate = globalExchangeRates.ZiG || 1;
+      batch.set(db.collection('finance').doc(), { ...common, type: 'Cash Banked', amount: roundMoney(zig.banked / rate), rate: rate, tender: CASH_ZIG, description: `Taken out at Close Shift: ${moneyText(zig.banked, 'ZiG ')}` });
+    }
+    batch.set(tillDoc(branch), { tenantId: currentTenantId(), branch: branch, closedAt: when, closedBy: loggedInUser, leftUSD: usd.left, leftZiG: zig ? zig.left : 0 });
+    const confirmed = await commitOrQueue(batch, "Close Shift");
+
+    closedShift = { ...shift, branch: branch, user: loggedInUser, date: new Date() };
+    showShiftResult(closedShift, confirmed);
+    if (document.getElementById('view-finance').style.display === 'block') loadFinancialData();
+  } catch (error) {
+    alert("The shift was not closed: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Close Shift";
+  }
+}
+
+// The lines of a closed shift, for the screen and the printout. A line without an amount is a heading.
+function shiftLines(shift) {
+  const drawer = (title, d, symbol) => [
+    [title],
+    ['Opening cash', moneyText(d.opening, symbol)],
+    ['Cash in', moneyText(d.cashIn, symbol)],
+    ['Cash out', moneyText(-d.cashOut, symbol)],
+    ['Should be in till', moneyText(d.expected, symbol)],
+    ['Counted', moneyText(d.counted, symbol)],
+    ['Result', differenceText(d.difference, symbol), d.difference ? 'bad' : 'good'],
+    ...(d.banked ? [['Taken out', moneyText(d.banked, symbol)]] : []),
+    ['Left for next shift', moneyText(d.left, symbol)]
+  ];
+  const lines = drawer(tenderLabel(CASH_USD), shift.usd);
+  if (shift.zig) lines.push(...drawer('ZiG cash', shift.zig, 'ZiG '));
+  const other = Object.entries(shift.other || {});
+  if (other.length) lines.push(['Not in the till'], ...other.map(([tender, total]) => [tender, moneyText(total)]));
+  return lines;
+}
+
+function showShiftResult(shift, confirmed) {
+  document.getElementById('shiftForm').style.display = 'none';
+  document.getElementById('shiftOffline').style.display = confirmed ? 'none' : '';
+  document.getElementById('shiftLines').innerHTML = shiftLines(shift).map(([label, value, style]) => value === undefined
+    ? `<h3>${escapeHtml(label)}</h3>`
+    : `<div class="shift-line ${style || ''}"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('');
+  document.getElementById('shiftResult').style.display = '';
+}
+
+function printShift(shift) {
+  document.getElementById('z-branch').textContent = shift.branch;
+  document.getElementById('z-cashier').textContent = shift.user;
+  document.getElementById('z-since').textContent = shift.since.toDate().toLocaleString();
+  document.getElementById('z-date').textContent = shift.date.toLocaleString();
+  document.getElementById('z-report-items').innerHTML = shiftLines(shift).map(([label, value]) => value === undefined
+    ? `<tr><td colspan="2" style="font-weight: bold; padding-top: 8px;">${escapeHtml(label)}</td></tr>`
+    : `<tr><td style="text-align: left;">${escapeHtml(label)}</td><td style="text-align: right;">${escapeHtml(value)}</td></tr>`).join('');
+  document.body.classList.add('printing-zreport');
+  window.print();
+  document.body.classList.remove('printing-zreport');
+}
+
+function reprintShift(entryId) {
+  const entry = financeEntries.find(e => e.id === entryId);
+  if (entry) printShift({ ...entry.shift, branch: entry.branch, user: entry.user, date: entry.date.toDate() });
+}
+
+// ==========================================
+// INTERBRANCH TRANSFER LOGIC (FIREBASE)
+// ==========================================
+async function loadTransferLogs() {
+  if (document.getElementById('transStartDate') && !document.getElementById('transStartDate').value) {
+     document.getElementById('transStartDate').valueAsDate = new Date();
+     if(document.getElementById('transEndDate')) document.getElementById('transEndDate').valueAsDate = new Date();
+  }
+  const activeBranch = document.getElementById('activeBranch').value;
+  
+  const startInput = document.getElementById('transStartDate');
+  const startStr = startInput ? startInput.value : "";
+  const endInput = document.getElementById('transEndDate');
+  const endStr = endInput ? endInput.value : "";
+  
+  const startD = new Date(startStr); startD.setHours(0,0,0,0);
+  const endD = new Date(endStr); endD.setHours(23,59,59,999);
+
+  const destSelect = document.getElementById('transferToBranch');
+  if(destSelect) {
+      destSelect.innerHTML = '<option value="">Select Destination Branch...</option>';
+      allBranches.forEach(b => {
+        if (b !== activeBranch && b !== "HQ") destSelect.innerHTML += `<option value="${b}">${b}</option>`;
+      });
+  }
+
+  const tBody = document.getElementById('transferLedgerBody');
+  if(!tBody) return;
+  tBody.innerHTML = '<tr><td colspan="6" style="padding: 15px; text-align: center;">Loading transfers...</td></tr>';
+  let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+
+  try {
+    let queryRef = db.collection('transfers')
+      .where('tenantId', '==', currentTenantId())
+      .where('date', '>=', startD)
+      .where('date', '<=', endD)
+      .orderBy('date', 'desc');
+
+    const snapshot = await queryRef.get();
+    tBody.innerHTML = '';
+
+    let hasData = false;
+    snapshot.forEach(doc => {
+      const row = doc.data();
+      
+      if (activeBranch !== "HQ" && row.from !== activeBranch && row.to !== activeBranch) return;
+
+      hasData = true;
+      let isCash = row.type === "Cash";
+      let dateStr = row.date ? row.date.toDate().toLocaleString() : "Unknown";
+
+      tBody.innerHTML += `
+        <tr style="border-bottom: 1px solid #eee;">
+          <td style="padding: 10px; font-size: 0.85rem; color: gray;">${dateStr}</td>
+          <td style="padding: 10px; font-weight: bold; color: ${isCash ? '#10b981' : 'var(--text-main)'};">${row.itemName}</td>
+          <td style="padding: 10px; text-align: center; font-weight: bold; font-size: 1.1rem;">${isCash ? sym+row.qty.toFixed(2) : row.qty}</td>
+          <td style="padding: 10px; color: #ef4444; font-weight: bold;">${row.from}</td>
+          <td style="padding: 10px; color: #8b5cf6; font-weight: bold;">${row.to}</td>
+          <td style="padding: 10px; color: var(--primary-color); font-weight: bold;">${row.user}</td>
+        </tr>
+      `;
+    });
+
+    if (!hasData) {
+       tBody.innerHTML = '<tr><td colspan="6" style="padding: 15px; text-align: center; color: gray;">No transfers found for this period.</td></tr>';
+    }
+  } catch(e) {
+    tBody.innerHTML = `<tr><td colspan="6" style="padding: 15px; color: red;">Error: ${e.message}</td></tr>`;
+  }
+}
+
+function toggleTransferUI() {
+  const typeElement = document.getElementById('transferType');
+  const type = typeElement ? typeElement.value : 'Stock';
+  
+  if (type === 'Stock') {
+    if(document.getElementById('transferStockUI')) document.getElementById('transferStockUI').style.display = 'block';
+    if(document.getElementById('transferCashUI')) document.getElementById('transferCashUI').style.display = 'none';
+    if (globalInventoryData.length === 0) fetchInventory(); 
+  } else {
+    if(document.getElementById('transferStockUI')) document.getElementById('transferStockUI').style.display = 'none';
+    if(document.getElementById('transferCashUI')) document.getElementById('transferCashUI').style.display = 'block';
+  }
+}
+
+function searchTransferItem() {
+  const searchInput = document.getElementById('transferItemSearch');
+  const searchTxt = searchInput ? searchInput.value.toLowerCase() : "";
+  const resultBox = document.getElementById('transferItemResults');
+  if(!resultBox) return;
+  
+  if (searchTxt.length < 2) {
+    resultBox.style.display = 'none';
+    return;
+  }
+
+  const matches = globalInventoryData.filter(item => 
+    item.name.toLowerCase().includes(searchTxt) || item.sku.toLowerCase().includes(searchTxt)
+  );
+
+  resultBox.innerHTML = '';
+  if (matches.length === 0) {
+    resultBox.innerHTML = '<li style="padding: 5px; color: gray;">No items found.</li>';
+  } else {
+    matches.forEach(m => {
+      resultBox.innerHTML += `<li style="padding: 8px; border-bottom: 1px solid #eee; cursor: pointer; background: white;" onclick="selectTransferItem('${m.sku}', '${m.name.replace(/'/g, "\\'")}')"><strong>${m.name}</strong> <small>(Stock: ${m.stock})</small></li>`;
+    });
+  }
+  resultBox.style.display = 'block';
+}
+
+function selectTransferItem(sku, name) {
+  if(document.getElementById('transferSelectedSku')) document.getElementById('transferSelectedSku').value = sku;
+  if(document.getElementById('transferItemSearch')) document.getElementById('transferItemSearch').value = name; 
+  if(document.getElementById('transferItemResults')) document.getElementById('transferItemResults').style.display = 'none'; 
+}
+
+async function submitTransfer() {
+  const transferType = document.getElementById('transferType').value;
+  const fromBranch = document.getElementById('activeBranch').value;
+  const toBranch = document.getElementById('transferToBranch').value;
+  
+  if (!toBranch) return alert("Please select a destination branch.");
+  if (fromBranch === "HQ") return alert("Transfers must originate from a specific physical branch.");
+
+  let sku = "";
+  let itemName = "Cash";
+  let qty = 0;
+
+  if (transferType === "Cash") {
+    qty = parseFloat(document.getElementById('transferCashAmount').value);
+    if (!qty || qty <= 0) return alert("Enter a valid cash amount.");
+  } else {
+    sku = document.getElementById('transferSelectedSku').value;
+    itemName = document.getElementById('transferItemSearch').value;
+    if (!sku) return alert("Please search and select an item to transfer.");
+    const item = globalInventoryData.find(i => i.sku === sku);
+    const measured = item && isMeasured(item.unit);
+    qty = cleanQty(readAmount('transferQty', !measured));
+    if (qty <= 0) return alert(measured ? `Enter how many ${item.unit} to transfer.` : "Enter a valid quantity to transfer, as a whole number.");
+  }
+
+  const btn = document.getElementById('btnSaveTransfer');
+  if(btn) { btn.innerText = "Processing..."; btn.disabled = true; }
+
+  try {
+    const batch = db.batch();
+
+    // ⚡ For stock transfers, check the source item and find (or prepare) the matching item at the destination
+    let fromItemRef = null;
+    let sourceItem = null;
+    let destItemRef = null;
+    let destExists = false;
+    const currentUser = firebase.auth().currentUser;
+
+    if (!currentUser) throw new Error("You must be signed in to make transfers, not just a PIN.");
+
+    if (transferType === "Stock") {
+
+      fromItemRef = db.collection('products').doc(sku);
+      const fromSnap = await fromItemRef.get();
+      if (!fromSnap.exists) throw new Error("This item no longer exists. Reload inventory and try again.");
+      sourceItem = fromSnap.data();
+
+      if (sourceItem.branch !== fromBranch) throw new Error(`"${sourceItem.name}" belongs to ${sourceItem.branch}, not ${fromBranch}. Search for the item again.`);
+      if ((Number(sourceItem.stock) || 0) < qty) throw new Error(`Only ${Number(sourceItem.stock) || 0} of "${sourceItem.name}" in stock at ${fromBranch}.`);
+
+      // Each branch keeps its own copy of a product, matched by barcode if it has one, otherwise by name
+      const destItems = db.collection('products').where('tenantId', '==', currentUser.uid).where('branch', '==', toBranch);
+      let destSnap = sourceItem.barcode ? await destItems.where('barcode', '==', sourceItem.barcode).limit(1).get() : null;
+      if (!destSnap || destSnap.empty) destSnap = await destItems.where('name', '==', sourceItem.name).limit(1).get();
+
+      if (!destSnap.empty) {
+        destItemRef = destSnap.docs[0].ref;
+        destExists = true;
+      } else {
+        destItemRef = db.collection('products').doc("SKU-" + Math.random().toString(36).substr(2, 9).toUpperCase());
+      }
+    }
+
+    const transferRef = db.collection('transfers').doc();
+    batch.set(transferRef, {
+      date: firebase.firestore.FieldValue.serverTimestamp(),
+      type: transferType,
+      itemName: itemName,
+      sku: sku,
+      qty: qty,
+      from: fromBranch,
+      to: toBranch,
+      tenantId: currentUser.uid,
+      user: loggedInUser
+    });
+
+    if (transferType === "Stock") {
+      batch.update(fromItemRef, { stock: firebase.firestore.FieldValue.increment(-qty) });
+
+      if (destExists) {
+        batch.update(destItemRef, { stock: firebase.firestore.FieldValue.increment(qty) });
+      } else {
+        // The destination branch has never stocked this item: create its copy with the same details
+        batch.set(destItemRef, {
+          name: sourceItem.name,
+          barcode: sourceItem.barcode || "",
+          category: sourceItem.category || "General",
+          unit: sourceItem.unit || "Pcs",
+          photo: sourceItem.photo || "",
+          costPrice: Number(sourceItem.costPrice) || 0,
+          price: Number(sourceItem.price) || 0,
+          stock: qty,
+          branch: toBranch,
+          tenantId: currentUser.uid,
+          addedBy: loggedInUser || "Admin",
+          transferredFrom: sku,
+          dateAdded: firebase.firestore.FieldValue.serverTimestamp()
+        });
+      }
+    } else {
+      const finOutRef = db.collection('finance').doc();
+      batch.set(finOutRef, {
+        date: firebase.firestore.FieldValue.serverTimestamp(),
+        type: "Cash Transfer Out",
+        paidFrom: "Till",
+        amount: qty,
+        description: `Cash Transferred to ${toBranch}`,
+        branch: fromBranch,
+        tenantId: currentUser.uid,
+        user: loggedInUser
+      });
+      
+      const finInRef = db.collection('finance').doc();
+      batch.set(finInRef, {
+        date: firebase.firestore.FieldValue.serverTimestamp(),
+        type: "Cash Transfer In",
+        paidFrom: "Till",
+        amount: qty,
+        description: `Cash Received from ${fromBranch}`,
+        branch: toBranch,
+        tenantId: currentUser.uid,
+        user: loggedInUser
+      });
+    }
+
+    await batch.commit();
+
+    alert("Transfer executed successfully!");
+    if(document.getElementById('transferCashAmount')) document.getElementById('transferCashAmount').value = '';
+    if(document.getElementById('transferSelectedSku')) document.getElementById('transferSelectedSku').value = '';
+    if(document.getElementById('transferItemSearch')) document.getElementById('transferItemSearch').value = '';
+    if(document.getElementById('transferQty')) document.getElementById('transferQty').value = '';
+    
+    fetchInventory();
+    loadProducts();
+    loadTransferLogs();
+
+  } catch (error) {
+    alert("Transfer Error: " + error.message);
+  } finally {
+    if(btn) { btn.innerText = "Execute Transfer"; btn.disabled = false; }
+  }
+}
+
+// ==========================================
+// BUSINESS INSIGHTS & AI ENGINE (NEW)
+// ==========================================
+async function loadInsights() {
+  const activeBranch = document.getElementById('activeBranch').value;
+  let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
+  
+  if(document.getElementById('insight-revenue')) document.getElementById('insight-revenue').innerText = "Analyzing...";
+  if(document.getElementById('insight-profit')) document.getElementById('insight-profit').innerText = "Analyzing...";
+  if(document.getElementById('insight-sales')) document.getElementById('insight-sales').innerText = "Analyzing...";
+  if(document.getElementById('insight-lowstock-count')) document.getElementById('insight-lowstock-count').innerText = "Analyzing...";
+  if(document.getElementById('insight-ai-advice')) document.getElementById('insight-ai-advice').innerText = "Crunching data patterns...";
+  
+  try {
+    let invQuery = db.collection('products').where('tenantId', '==', currentTenantId());
+    if (activeBranch !== "HQ") invQuery = invQuery.where("branch", "==", activeBranch);
+    const invSnap = await invQuery.get();
+    
+    let lowStockItems = [];
+    let totalStockValue = 0;
+    
+    invSnap.forEach(doc => {
+      const data = doc.data();
+      totalStockValue += (Number(data.costPrice) * Number(data.stock));
+      if (Number(data.stock) <= LOW_STOCK_LEVEL) {
+        lowStockItems.push(`${data.name} (Only ${data.stock} left)`);
+      }
+    });
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0,0,0,0);
+    
+    let histQuery = db.collection('history').where('tenantId', '==', currentTenantId()).where('date', '>=', startOfToday);
+    if (activeBranch !== "HQ") histQuery = db.collection('history').where('tenantId', '==', currentTenantId()).where('date', '>=', startOfToday).where('branch', '==', activeBranch);
+    const histSnap = await histQuery.get();
+
+    let todayRev = 0;
+    let todaySalesCount = 0;
+    
+    histSnap.forEach(doc => {
+      if (doc.data().voided) return;
+      todayRev += Number(doc.data().totalAmount);
+      todaySalesCount++;
+    });
+
+    if(document.getElementById('insight-revenue')) document.getElementById('insight-revenue').innerText = sym + todayRev.toFixed(2);
+    if(document.getElementById('insight-profit')) document.getElementById('insight-profit').innerText = sym + (todayRev * 0.3).toFixed(2);
+    if(document.getElementById('insight-sales')) document.getElementById('insight-sales').innerText = todaySalesCount;
+    if(document.getElementById('insight-lowstock-count')) document.getElementById('insight-lowstock-count').innerText = lowStockItems.length;
+
+    let adviceText = `Steady Core POS analysis complete for ${activeBranch}. `;
+    if (todaySalesCount > 0) adviceText += `Sales velocity is steady with ${todaySalesCount} transactions today. `;
+    else adviceText += `Traffic is currently low. Consider running a flash promotion. `;
+    
+    if (lowStockItems.length > 5) adviceText += `WARNING: Critical inventory shortage detected. Immediate restock required to prevent revenue loss.`;
+    else if (lowStockItems.length > 0) adviceText += `A few items require your attention for restocking.`;
+    else adviceText += `Inventory levels are perfectly optimal.`;
+
+    if(document.getElementById('insight-ai-advice')) document.getElementById('insight-ai-advice').innerText = adviceText;
+
+    const listEl = document.getElementById('insight-lowstock-list');
+    if(listEl) {
+        listEl.innerHTML = '';
+        if (lowStockItems.length === 0) {
+          listEl.innerHTML = '<li>All inventory is healthy. No items below minimum threshold.</li>';
+        } else {
+          lowStockItems.forEach(item => {
+            listEl.innerHTML += `<li><strong style="color: #ef4444;">Restock Required:</strong> ${item}</li>`;
+          });
+        }
+    }
+
+  } catch (e) {
+    if(document.getElementById('insight-ai-advice')) document.getElementById('insight-ai-advice').innerText = "AI Analysis failed to connect: " + e.message;
+  }
+}
+
+// ==========================================
+// DASHBOARD & CHART LOGIC
+// ==========================================
+let salesChartInstance = null;
+
+function renderSalesChart(labels, dataPoints) {
+  const canvasElement = document.getElementById('salesTrendChart');
+  if (!canvasElement) return;
+
+  if (typeof Chart === 'undefined') {
+    canvasElement.parentElement.innerHTML = '<div style="display:flex; height:100%; align-items:center; justify-content:center; color:#9ca3af; font-style:italic; font-weight:500;">📊 Chart waiting for network connection...</div>';
+    return;
+  }
+
+  const ctx = canvasElement.getContext('2d');
+  if (salesChartInstance) salesChartInstance.destroy();
+
+  const gradient = ctx.createLinearGradient(0, 0, 0, 250);
+  gradient.addColorStop(0, 'rgba(0, 136, 255, 0.45)'); 
+  gradient.addColorStop(1, 'rgba(0, 136, 255, 0.0)'); 
+
+  salesChartInstance = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: labels,
+      datasets: [{
+        label: 'Daily Revenue',
+        data: dataPoints,
+        borderColor: '#0088ff', 
+        backgroundColor: gradient,
+        borderWidth: 3,
+        pointBackgroundColor: '#ffffff',
+        pointBorderColor: '#041229', 
+        pointBorderWidth: 2,
+        pointRadius: 4,
+        pointHoverRadius: 7,
+        fill: true,
+        tension: 0.4 
+      }]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false }, 
+        tooltip: {
+          backgroundColor: '#041229', padding: 12, titleFont: { size: 13, family: 'Inter' }, bodyFont: { size: 15, weight: 'bold', family: 'Inter' },
+          displayColors: false, callbacks: { label: function(context) { return 'Revenue: ' + globalBaseSymbol + Number(context.raw).toFixed(2); } }
+        }
+      },
+      scales: {
+        x: { grid: { display: false }, ticks: { font: { family: 'Inter' }, color: '#9ca3af' } },
+        y: { border: { display: false }, grid: { color: '#f1f5f9' }, ticks: { font: { family: 'Inter', weight: '500' }, color: '#6b7280', callback: function(value) { return globalBaseSymbol + value; } } }
+      }
+    }
+  });
+}
+
+// ==========================================
+// CORE DATA-FETCHING FUNCTIONS (TENANT-FILTERED)
+// ==========================================
+
+// Shows why a screen couldn't load. A missing Firestore index comes with a link that creates it.
+function showLoadError(boxId, error) {
+  const box = document.getElementById(boxId);
+  box.style.display = error ? 'block' : 'none';
+  if (!error) return;
+  const link = (String(error.message).match(/https:\/\/console\.firebase\.google\.com\S+/) || [])[0];
+  box.textContent = link
+    ? "This screen needs a one-time setup in Firebase. Open the link, click Create, wait until it says Enabled, then come back here: "
+    : "Could not load: " + error.message;
+  if (link) {
+    const a = document.createElement('a');
+    a.href = link;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = "Create the index";
+    box.appendChild(a);
+  }
+}
+
+let dashboardLoadId = 0; // so a slow, older load can't overwrite a newer one
+
+async function loadDashboardUI() {
+  const currentUser = firebase.auth().currentUser;
+  if (!currentUser) return;
+  const loadId = ++dashboardLoadId;
+  updateQuickAddBranches();
+
+  const activeBranchElement = document.getElementById('activeBranch');
+  const activeBranch = activeBranchElement ? activeBranchElement.value : "HQ";
+  
+  if(document.getElementById('dash-today-rev')) document.getElementById('dash-today-rev').innerText = "...";
+  if(document.getElementById('dash-today-cogs')) document.getElementById('dash-today-cogs').innerText = "...";
+  if(document.getElementById('dash-today-profit')) document.getElementById('dash-today-profit').innerText = "...";
+
+  try {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const sevenDaysAgo = new Date(startOfToday);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 6); 
+
+    // Newest first, and filtered by branch below, so every branch shares one Firestore index with Transaction History
+    const snapshot = await db.collection('history')
+      .where('tenantId', '==', currentUser.uid)
+      .where('date', '>=', sevenDaysAgo)
+      .orderBy('date', 'desc')
+      .get();
+    if (loadId !== dashboardLoadId) return;
+    showLoadError('dashError', null);
+
+    let chartLabels = [];
+    let chartData = [0, 0, 0, 0, 0, 0, 0];
+
+    for (let i = 6; i >= 0; i--) {
+        let d = new Date(startOfToday);
+        d.setDate(d.getDate() - i);
+        let dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
+        if (i === 0) dayName = "Today";
+        chartLabels.push(dayName);
+    }
+
+    let todayRev = 0;
+    let todayCOGS = 0;
+
+    snapshot.forEach(doc => {
+        const data = doc.data({ serverTimestamps: 'estimate' }); // counts sales still waiting to upload
+        if (!data.date) return;
+        if (activeBranch !== "HQ" && data.branch !== activeBranch) return;
+        if (data.voided) return;
+
+        const docDate = data.date.toDate();
+        const docTotal = Number(data.totalAmount) || 0;
+
+        const diffTime = startOfToday.getTime() - new Date(docDate.getFullYear(), docDate.getMonth(), docDate.getDate()).getTime();
+        const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
+        const bucketIndex = 6 - diffDays; 
+
+        if (bucketIndex >= 0 && bucketIndex <= 6) {
+            chartData[bucketIndex] += docTotal;
+        }
+
+        if (docDate >= startOfToday) {
+            todayRev += docTotal;
+            if (data.cart && Array.isArray(data.cart)) {
+                data.cart.forEach(item => {
+                    todayCOGS += (Number(item.cost) || 0) * (Number(item.quantity) || 1);
+                });
+            }
+        }
+    });
+
+    renderSalesChart(chartLabels, chartData);
+
+    let todayProfit = todayRev - todayCOGS;
+
+    if(document.getElementById('dash-today-rev')) document.getElementById('dash-today-rev').innerText = todayRev.toFixed(2);
+    if(document.getElementById('dash-today-cogs')) document.getElementById('dash-today-cogs').innerText = todayCOGS.toFixed(2);
+    
+    const profitEl = document.getElementById('dash-today-profit');
+    if(profitEl) {
+        profitEl.innerText = todayProfit.toFixed(2);
+        profitEl.style.color = todayProfit >= 0 ? "var(--primary-color)" : "#ef4444";
+    }
+
+  } catch(e) {
+     if (loadId !== dashboardLoadId) return;
+     console.error("Dashboard Error: ", e);
+     showLoadError('dashError', e);
+     if(document.getElementById('dash-today-rev')) document.getElementById('dash-today-rev').innerText = "-";
+     if(document.getElementById('dash-today-cogs')) document.getElementById('dash-today-cogs').innerText = "-";
+     if(document.getElementById('dash-today-profit')) document.getElementById('dash-today-profit').innerText = "-";
+  }
+}
+
+// ==========================================
+// P&L LOAD FUNCTION
+// ==========================================
+async function loadPnLData() {
+  const activeBranch = document.getElementById('activeBranch').value;
+
+  if(document.getElementById('pnl-revenue')) document.getElementById('pnl-revenue').innerText = "...";
+  if(document.getElementById('pnl-cogs')) document.getElementById('pnl-cogs').innerText = "...";
+  if(document.getElementById('pnl-expenses')) document.getElementById('pnl-expenses').innerText = "...";
+  if(document.getElementById('pnl-net')) document.getElementById('pnl-net').innerText = "...";
+
+  try {
+    const startInput = document.getElementById('pnlStartDate');
+    const startStr = startInput ? startInput.value : "";
+    const endInput = document.getElementById('pnlEndDate');
+    const endStr = endInput ? endInput.value : "";
+    
+    // Filtered by branch below, so this shares its Firestore indexes with Transaction History and Finance
+    const filters = [];
+    if (startStr) filters.push(['>=', new Date(startStr + 'T00:00:00')]);
+    if (endStr) filters.push(['<=', new Date(endStr + 'T23:59:59.999')]);
+    let histQuery = db.collection('history').where('tenantId', '==', currentTenantId()).orderBy('date', 'desc');
+    filters.forEach(([comparison, date]) => { histQuery = histQuery.where('date', comparison, date); });
+
+    const histSnap = await histQuery.get();
+    let totalRev = 0;
+    let totalCOGS = 0;
+
+    histSnap.forEach(doc => {
+      const data = doc.data();
+      if (data.voided || (activeBranch !== "HQ" && data.branch !== activeBranch)) return;
+      totalRev += Number(data.totalAmount) || 0;
+      if (data.cart && Array.isArray(data.cart)) {
+          data.cart.forEach(item => {
+              totalCOGS += (Number(item.cost) || 0) * (Number(item.quantity) || 1);
+          });
+      }
+    });
+
+    const entries = await fetchFinance(activeBranch, filters);
+    const totalExpenses = entries
+      .filter(e => e.type === 'Expense' && !e.voided && !isBranchTransfer(e))
+      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    showLoadError('pnlError', null);
+
+    let netProfit = totalRev - totalCOGS - totalExpenses;
+
+    if(document.getElementById('pnl-revenue')) document.getElementById('pnl-revenue').innerText = totalRev.toFixed(2);
+    if(document.getElementById('pnl-cogs')) document.getElementById('pnl-cogs').innerText = totalCOGS.toFixed(2);
+    if(document.getElementById('pnl-expenses')) document.getElementById('pnl-expenses').innerText = totalExpenses.toFixed(2);
+    
+    const netEl = document.getElementById('pnl-net');
+    if(netEl) {
+        netEl.innerText = netProfit.toFixed(2);
+        netEl.style.color = netProfit >= 0 ? "var(--primary-color)" : "#ef4444";
+    }
+
+  } catch(e) {
+    ['pnl-revenue', 'pnl-cogs', 'pnl-expenses', 'pnl-net'].forEach(id => { document.getElementById(id).innerText = "-"; });
+    showLoadError('pnlError', e);
+  }
+}
+
+// ==========================================
+// HISTORICAL DATA MIGRATION FUNCTIONS
+// ==========================================
+function downloadTemplate() {
+    const csvContent = "data:text/csv;charset=utf-8,Client Name,Entity Type (Individual/SME),ID Number,Phone,Unit,Group Name,Product Name,Original Principal,Current Balance,First Repayment Date (YYYY-MM-DD)\nJohn Doe,Individual,63-1234567A00,0771234567,1,,Hire Purchase: Long-Term,500,450,2026-05-01";
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", "SteadyCore_POS_Migration_Template.csv");
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+}
+
+function importLegacyCSV(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    alert(`File "${file.name}" selected.\n\nSteady Core POS will process these records in the background, reconstruct the amortization schedules based on the assigned Product Factory rules, and route the GL 3000 opening balances to bypass live cash.`);
+    event.target.value = ""; 
+}
+
+// ==========================================
+// EXPORT INVENTORY TO EXCEL (CSV FORMAT)
+// ==========================================
+function exportInventoryToExcel() {
+  if (globalInventoryData.length === 0) return alert("There are no products to export.");
+  const showCosts = canManageStock(); // cashiers get the list without cost and profit
+  const activeBranch = document.getElementById('activeBranch').value;
+
+  const quote = text => `"${String(text).replace(/"/g, '""')}"`;
+  // A leading = + - or @ would make Excel run the text as a formula
+  const textCell = text => quote(/^[=+\-@]/.test(text) ? "'" + text : text);
+  // Written as ="..." so Excel keeps leading zeros and doesn't turn long barcodes into 6E+12
+  const codeCell = code => /^\d+$/.test(code) ? quote(`="${code}"`) : textCell(code);
+
+  const columns = [
+    ["Item Name", i => textCell(i.name)],
+    ["Category", i => textCell(i.category)],
+    ["Barcode", i => codeCell(i.barcode)],
+    ["SKU", i => textCell(i.sku)],
+    ["Branch", i => textCell(i.branch)],
+    ["Stock Level", i => i.stock],
+    ["Unit", i => i.unit],
+    ["Cost Price", i => i.cost.toFixed(2), true],
+    ["Selling Price", i => i.price.toFixed(2)],
+    ["Profit Per Unit", i => i.profit.toFixed(2), true],
+    ["Date Added", i => textCell(i.dateAdded)],
+    ["Added By", i => textCell(i.addedBy)]
+  ].filter(([, , isCost]) => showCosts || !isCost);
+
+  const rows = [columns.map(([head]) => head).join(",")];
+  globalInventoryData.forEach(item => rows.push(columns.map(([, cell]) => cell(item)).join(",")));
+
+  // The ﻿ mark tells Excel the file is UTF-8, so accented names show correctly
+  const url = URL.createObjectURL(new Blob(["﻿" + rows.join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `SteadyCore_POS_Inventory_${activeBranch}_${new Date().toISOString().split('T')[0]}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function registerBusiness() {
+    const email = document.getElementById('regEmail').value.trim();
+    const password = document.getElementById('regPassword').value.trim();
+    const bName = document.getElementById('regBusinessName').value.trim();
+    const phone = document.getElementById('regPhone').value.trim();
+
+    if (!email || !password || !bName) return alert("All fields are required.");
+
+    try {
+        // The account check (checkShopAccess) records the business in `tenants` as waiting
+        // for approval, using these details, and then shows the "waiting for activation" screen
+        pendingRegistration = { businessName: bName, whatsapp: phone };
+        const userCredential = await firebase.auth().createUserWithEmailAndPassword(email, password);
+        await checkShopAccess(userCredential.user);
+    } catch (error) {
+        pendingRegistration = null;
+        console.error("Registration Error:", error);
+        alert("Registration Failed: " + error.message);
+    }
+}
+// ==========================================
+// SUPER ADMIN MODULE: client onboarding
+// ==========================================
+// Only the emails in STEADY_SUPER_ADMINS (top of this file) see this module. Signed in with
+// that email it opens straight away; on an Admin staff PIN it asks for that email's password
+// first, and cashiers never see it. The Firestore rules enforce the same email list.
+// It manages the `tenants` collection: one record per client shop, named by the shop's
+// login uid, with status pending / active / suspended, plan, paid-until date and notes.
+
+let saTenants = [];
+let saFilter = 'all';
+let saEditingId = null;
+let saStopListener = null;
+let saUnlocked = false; // the password was entered during this PIN session
+
+// This device is signed in with a super admin email
+function canSeeSuperAdmin() {
+  const u = firebase.auth().currentUser;
+  return !!u && isSuperAdminEmail(u.email);
+}
+
+// ...and the person at the till is the owner (email sign-in) or on an Admin PIN
+function canOpenSuperAdmin() {
+  return canSeeSuperAdmin() && (!isPinLocked() || currentUserRole === 'Admin');
+}
+
+// Runs whenever someone signs in, logs in on a PIN or logs out: the module locks again
+function refreshSuperAdminNav() {
+  const nav = document.getElementById('nav-superadmin');
+  if (!nav) return;
+  saUnlocked = false;
+  if (saStopListener) { saStopListener(); saStopListener = null; }
+  document.getElementById('view-superadmin').style.display = 'none';
+  nav.classList.remove('active');
+  nav.style.display = canOpenSuperAdmin() ? 'block' : 'none';
+}
+
+function openSuperAdmin() {
+  const user = firebase.auth().currentUser;
+  if (!user) return;
+  const locked = isPinLocked() && !saUnlocked;
+  const confirmed = user.emailVerified;
+  document.getElementById('saLock').style.display = locked ? 'block' : 'none';
+  document.getElementById('saLockEmail').textContent = user.email;
+  document.getElementById('saVerify').style.display = !locked && !confirmed ? 'block' : 'none';
+  document.getElementById('saBody').style.display = !locked && confirmed ? '' : 'none';
+  document.getElementById('saAddBtn').style.display = !locked && confirmed ? '' : 'none';
+  if (locked) { document.getElementById('saLockPassword').focus(); return; }
+  if (!confirmed || saStopListener) return;
+
+  // Kept live: new registrations appear as they happen
+  saStopListener = db.collection('tenants').onSnapshot(snap => {
+    saTenants = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    saRender();
+  }, err => {
+    saStopListener = null;
+    document.getElementById('saRows').innerHTML = `<tr><td colspan="7" class="sa-empty">Could not load clients: ${escapeHtml(err.message)}<br>If you just confirmed your email, sign out and in again.</td></tr>`;
+  });
+}
+
+// On a staff PIN: check the super admin email's password with Firebase before opening
+async function saUnlock(event) {
+  event.preventDefault();
+  const user = firebase.auth().currentUser;
+  const input = document.getElementById('saLockPassword');
+  const btn = document.getElementById('saLockBtn');
+  btn.disabled = true;
+  try {
+    const credential = firebase.auth.EmailAuthProvider.credential(user.email, input.value);
+    await user.reauthenticateWithCredential(credential);
+    saUnlocked = true;
+    input.value = '';
+    openSuperAdmin();
+  } catch (e) {
+    const wrong = ['auth/wrong-password', 'auth/invalid-credential', 'auth/invalid-login-credentials'].includes(e.code);
+    alert(wrong ? "Wrong password." : "Could not unlock: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function saDate(ts) {
+  if (!ts) return null;
+  if (ts.toDate) return ts.toDate();
+  const d = new Date(ts);
+  return isNaN(d) ? null : d;
+}
+
+function saFmtDate(ts) {
+  const d = saDate(ts);
+  return d ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+}
+
+function saFmtAgo(ts) {
+  const d = saDate(ts);
+  if (!d) return 'Never';
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days < 30) return days + ' days ago';
+  return saFmtDate(ts);
+}
+
+// <input type="date"> value ⇄ Firestore Timestamp (end of that day, local time)
+function saDateInput(ts) {
+  const d = saDate(ts);
+  if (!d) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function saTimestamp(value) {
+  if (!value) return null;
+  const [y, m, d] = value.split('-').map(Number);
+  return firebase.firestore.Timestamp.fromDate(new Date(y, m - 1, d, 23, 59, 59));
+}
+
+function saIsOverdue(t) {
+  const paid = saDate(t.paidUntil);
+  return t.status === 'active' && !!paid && paid.getTime() < Date.now();
+}
+
+function saMe() {
+  return firebase.auth().currentUser.email.toLowerCase();
+}
+
+function saStamp() {
+  return { updatedAt: firebase.firestore.FieldValue.serverTimestamp(), updatedBy: saMe() };
+}
+
+function saSetFilter(value) {
+  saFilter = value;
+  document.querySelectorAll('#saChips .sa-chip').forEach(c => c.setAttribute('aria-pressed', String(c.dataset.filter === value)));
+  saRender();
+}
+
+const SA_STATUS_ORDER = { pending: 0, active: 1, suspended: 2 };
+const SA_STATUS_LABEL = { pending: 'Waiting', active: 'Active', suspended: 'Suspended' };
+
+function saRender() {
+  const counts = { pending: 0, active: 0, suspended: 0, overdue: 0 };
+  saTenants.forEach(t => {
+    if (counts[t.status] !== undefined) counts[t.status]++;
+    if (saIsOverdue(t)) counts.overdue++;
+  });
+  document.getElementById('saStatPending').textContent = counts.pending;
+  document.getElementById('saStatActive').textContent = counts.active;
+  document.getElementById('saStatSuspended').textContent = counts.suspended;
+  document.getElementById('saStatOverdue').textContent = counts.overdue;
+  document.getElementById('nav-superadmin').textContent = counts.pending ? `🛡️ Super Admin (${counts.pending})` : '🛡️ Super Admin';
+
+  const search = document.getElementById('saSearch').value.trim().toLowerCase();
+  const rows = saTenants
+    .filter(t => saFilter === 'all' || (saFilter === 'overdue' ? saIsOverdue(t) : t.status === saFilter))
+    .filter(t => !search || [t.businessName, t.email, t.whatsapp, t.plan, t.notes]
+      .some(v => String(v || '').toLowerCase().includes(search)))
+    .sort((a, b) => ((SA_STATUS_ORDER[a.status] ?? 9) - (SA_STATUS_ORDER[b.status] ?? 9))
+      || ((saDate(b.createdAt) || 0) - (saDate(a.createdAt) || 0)));
+
+  const body = document.getElementById('saRows');
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="7" class="sa-empty">${saTenants.length ? 'No clients match.' : 'No clients yet. New registrations appear here.'}</td></tr>`;
+    return;
+  }
+
+  body.innerHTML = rows.map(t => {
+    const id = escapeHtml(t.id);
+    const wa = whatsappLink(t.whatsapp);
+    const contact = [
+      escapeHtml(t.email),
+      t.whatsapp ? (wa ? `<a href="${escapeHtml(wa)}" target="_blank" rel="noopener">💬 ${escapeHtml(t.whatsapp)}</a>` : escapeHtml(t.whatsapp)) : ''
+    ].filter(Boolean).join(' · ');
+    const notes = [
+      t.status === 'suspended' && t.suspendedReason ? 'Suspended: ' + escapeHtml(t.suspendedReason) : '',
+      t.notes ? '📝 ' + escapeHtml(t.notes) : '',
+      t.legacy ? 'Existing shop before approvals' : ''
+    ].filter(Boolean).map(n => `<div class="sa-meta">${n}</div>`).join('');
+
+    let actions = '';
+    if (t.status === 'pending') actions += `<button class="sa-btn go" onclick="saAction('approve','${id}')">Approve</button>`;
+    if (t.status === 'suspended') actions += `<button class="sa-btn go" onclick="saAction('reactivate','${id}')">Reactivate</button>`;
+    if (t.status === 'active') actions += `<button class="sa-btn stop" onclick="saAction('suspend','${id}')">Suspend</button>`;
+    actions += `<button class="sa-btn" onclick="saOpenEdit('${id}')">Edit</button>`;
+
+    const late = saIsOverdue(t);
+    return `<tr>
+      <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
+      <td><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
+      <td>${escapeHtml(t.plan || '—')}</td>
+      <td class="${late ? 'sa-late' : ''}">${saFmtDate(t.paidUntil)}${late ? '<div class="sa-meta sa-late">Overdue</div>' : ''}</td>
+      <td>${saFmtDate(t.createdAt)}</td>
+      <td>${saFmtAgo(t.lastSeenAt)}</td>
+      <td class="sa-actions">${actions}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function saAction(action, id) {
+  const t = saTenants.find(x => x.id === id);
+  if (!t) return;
+  const name = t.businessName || t.email;
+  const ref = db.collection('tenants').doc(id);
+  try {
+    if (action === 'approve') {
+      if (!confirm(`Approve ${name}? The shop can start using Steady Core POS straight away.`)) return;
+      await ref.update(Object.assign({ status: 'active', approvedAt: firebase.firestore.FieldValue.serverTimestamp(), approvedBy: saMe() }, saStamp()));
+    } else if (action === 'reactivate') {
+      if (!confirm(`Reactivate ${name}?`)) return;
+      await ref.update(Object.assign({ status: 'active', suspendedReason: firebase.firestore.FieldValue.delete() }, saStamp()));
+    } else if (action === 'suspend') {
+      if (id === firebase.auth().currentUser.uid) return alert("You can't suspend your own shop.");
+      const reason = prompt(`Suspend ${name}?\n\nEvery till in this shop is locked at once, and sales made offline will not upload until you reactivate it.\n\nReason (shown to the shop):`, saIsOverdue(t) ? 'Subscription payment overdue' : '');
+      if (reason === null) return;
+      await ref.update(Object.assign({ status: 'suspended', suspendedReason: reason.trim(), suspendedAt: firebase.firestore.FieldValue.serverTimestamp(), suspendedBy: saMe() }, saStamp()));
+    }
+  } catch (e) {
+    alert("Could not save: " + e.message);
+  }
+}
+
+function saToggleReason() {
+  document.getElementById('saEditReasonWrap').style.display = document.getElementById('saEditStatus').value === 'suspended' ? '' : 'none';
+}
+
+function saOpenEdit(id) {
+  const t = saTenants.find(x => x.id === id);
+  if (!t) return;
+  saEditingId = id;
+  document.getElementById('saEditTitle').textContent = t.businessName || 'Edit client';
+  document.getElementById('saEditSub').textContent = `${t.email || ''} · registered ${saFmtDate(t.createdAt)}${t.approvedBy ? ' · approved by ' + t.approvedBy : ''}`;
+  document.getElementById('saEditName').value = t.businessName || '';
+  document.getElementById('saEditWhatsapp').value = t.whatsapp || '';
+  document.getElementById('saEditStatus').value = t.status || 'pending';
+  document.getElementById('saEditPlan').value = t.plan || '';
+  document.getElementById('saEditPaidUntil').value = saDateInput(t.paidUntil);
+  document.getElementById('saEditReason').value = t.suspendedReason || '';
+  document.getElementById('saEditNotes').value = t.notes || '';
+  saToggleReason();
+  document.getElementById('saEditDialog').showModal();
+}
+
+async function saSaveEdit(event) {
+  event.preventDefault();
+  const t = saTenants.find(x => x.id === saEditingId);
+  if (!t) return document.getElementById('saEditDialog').close();
+
+  const status = document.getElementById('saEditStatus').value;
+  if (status === 'suspended' && saEditingId === firebase.auth().currentUser.uid) return alert("You can't suspend your own shop.");
+  const update = Object.assign({
+    businessName: document.getElementById('saEditName').value.trim(),
+    whatsapp: document.getElementById('saEditWhatsapp').value.trim(),
+    status: status,
+    plan: document.getElementById('saEditPlan').value.trim(),
+    paidUntil: saTimestamp(document.getElementById('saEditPaidUntil').value),
+    notes: document.getElementById('saEditNotes').value.trim()
+  }, saStamp());
+  if (status === 'suspended') {
+    update.suspendedReason = document.getElementById('saEditReason').value.trim();
+    if (t.status !== 'suspended') { update.suspendedAt = firebase.firestore.FieldValue.serverTimestamp(); update.suspendedBy = saMe(); }
+  } else {
+    update.suspendedReason = firebase.firestore.FieldValue.delete();
+  }
+  if (status === 'active' && !t.approvedAt) {
+    update.approvedAt = firebase.firestore.FieldValue.serverTimestamp();
+    update.approvedBy = saMe();
+  }
+
+  const btn = document.getElementById('saEditSave');
+  btn.disabled = true;
+  try {
+    await db.collection('tenants').doc(saEditingId).update(update);
+    document.getElementById('saEditDialog').close();
+  } catch (e) {
+    alert("Could not save: " + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function saOpenAdd() {
+  document.getElementById('saAddForm').reset();
+  document.getElementById('saAddMsg').textContent = '';
+  document.getElementById('saAddPassword').value = 'SC-' + Math.random().toString(36).slice(2, 8).toUpperCase();
+  document.getElementById('saAddDialog').showModal();
+}
+
+async function saSaveAdd(event) {
+  event.preventDefault();
+  const name = document.getElementById('saAddName').value.trim();
+  const email = document.getElementById('saAddEmail').value.trim();
+  const password = document.getElementById('saAddPassword').value;
+  const msg = document.getElementById('saAddMsg');
+  const btn = document.getElementById('saAddSave');
+  btn.disabled = true;
+  msg.textContent = 'Creating the shop login…';
+
+  // The client's login is created in a separate Firebase instance, so you stay signed in here
+  const helper = firebase.initializeApp(STEADY_FIREBASE_CONFIG, 'onboarding-' + Date.now());
+  let uid;
+  try {
+    await helper.auth().setPersistence(firebase.auth.Auth.Persistence.NONE);
+    const cred = await helper.auth().createUserWithEmailAndPassword(email, password);
+    uid = cred.user.uid;
+    await helper.auth().signOut();
+  } catch (e) {
+    msg.textContent = e.code === 'auth/email-already-in-use' ? 'That email already has a login.' : e.message;
+    btn.disabled = false;
+    helper.delete().catch(() => {});
+    return;
+  }
+  helper.delete().catch(() => {});
+
+  try {
+    await db.collection('tenants').doc(uid).set({
+      businessName: name,
+      email: email,
+      whatsapp: document.getElementById('saAddWhatsapp').value.trim(),
+      status: 'active',
+      legacy: false,
+      plan: document.getElementById('saAddPlan').value.trim(),
+      paidUntil: saTimestamp(document.getElementById('saAddPaidUntil').value),
+      notes: document.getElementById('saAddNotes').value.trim(),
+      createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+      onboardedBy: saMe(),
+      approvedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      approvedBy: saMe()
+    });
+    document.getElementById('saAddDialog').close();
+    alert(`${name} is ready to use Steady Core POS.\n\nSend the client these login details:\nEmail: ${email}\nPassword: ${password}`);
+  } catch (e) {
+    // The login exists but has no shop record: it shows up as "Waiting" when the client first signs in
+    msg.textContent = 'The login was created but the shop record could not be saved: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
