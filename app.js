@@ -374,9 +374,10 @@ async function initializeSystemData(tenantId) {
       let d = doc.data(); d.id = doc.id; systemUsers.push(d);
     });
 
-    if (!systemUsers.some(u => u.pin)) {
-      // Tie the default admin to the tenantId so they don't lose access
-      const defaultAdmin = { name: "System Admin", pin: "1234", role: "Admin", branch: "HQ", tenantId: tenantId };
+    if (!systemUsers.some(hasPin)) {
+      // Tie the default admin to the tenantId so they don't lose access.
+      // Its starting PIN can't log in: the owner is asked to choose a new one.
+      const defaultAdmin = { name: "System Admin", role: "Admin", branch: "HQ", tenantId: tenantId, ...(await pinRecord(STARTING_PIN)) };
       await db.collection('users').doc(tenantId + '_admin').set(defaultAdmin);
       defaultAdmin.id = tenantId + '_admin';
       systemUsers.push(defaultAdmin);
@@ -394,10 +395,12 @@ async function initializeSystemData(tenantId) {
     const loginSelect = document.getElementById('loginUserSelect');
     if(loginSelect) {
       loginSelect.innerHTML = '<option value="">-- Select Profile --</option>';
-      systemUsers.filter(u => u.pin).forEach(u => {
+      systemUsers.filter(hasPin).forEach(u => {
         loginSelect.innerHTML += `<option value="${escapeHtml(u.id)}">${escapeHtml(u.name)} (${escapeHtml(u.role)})</option>`;
       });
     }
+    // PINs saved before hashing are replaced with hashes first, so the easy-PIN check can see them
+    pinsReady = hashOldPins();
     checkStartingPins(); // the owner (signed in by email) replaces 1234 and other easy PINs
 
     if(document.getElementById('view-settings') && document.getElementById('view-settings').style.display === 'block'){
@@ -530,6 +533,62 @@ function pinProblem(pin) {
   return "";
 }
 
+// ---------- PIN hashing ----------
+// PINs are never stored as typed. Each profile keeps a random salt and a slow PBKDF2 hash,
+// so a PIN can't be read from the database or a till's offline copy of it.
+// `pin` holds a random placeholder instead: older copies of the app still cached on a till
+// look for that field, and without it would re-create the 1234 admin profile.
+const PIN_HASH_ITERATIONS = 150000;
+
+function bytesToHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(hex) {
+  return new Uint8Array(String(hex).match(/../g).map(h => parseInt(h, 16)));
+}
+
+async function hashPin(pin, saltHex, iterations) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: hexToBytes(saltHex), iterations: iterations }, key, 256);
+  return bytesToHex(new Uint8Array(bits));
+}
+
+// The fields to save on a profile for this PIN
+async function pinRecord(pin) {
+  const salt = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  return {
+    pinHash: await hashPin(pin, salt, PIN_HASH_ITERATIONS),
+    pinSalt: salt,
+    pinIterations: PIN_HASH_ITERATIONS,
+    pin: '#' + bytesToHex(crypto.getRandomValues(new Uint8Array(12))), // placeholder, see above
+    weakPin: !!(pin === STARTING_PIN || pinProblem(pin))
+  };
+}
+
+function hasPin(user) {
+  return !!(user.pinHash || user.pin);
+}
+
+async function pinMatches(user, pin) {
+  if (user.pinHash) return (await hashPin(pin, user.pinSalt, user.pinIterations || PIN_HASH_ITERATIONS)) === user.pinHash;
+  return !!user.pin && user.pin === pin; // a profile not converted yet
+}
+
+// Profiles saved before hashing still hold the PIN as typed: replace it with a hash
+async function hashOldPins() {
+  for (const u of systemUsers.filter(u => u.pin && !u.pinHash)) {
+    try {
+      const record = await pinRecord(u.pin);
+      await commitOrQueue(db.batch().update(db.collection('users').doc(u.id), record), `The PIN of "${u.name}"`);
+      Object.assign(u, record);
+    } catch (e) {
+      console.error("Could not secure the PIN of", u.name, e);
+    }
+  }
+}
+
 // Wrong PINs are counted on this device. After too many, the PIN screen waits a few minutes.
 function pinFailState() {
   try { return JSON.parse(localStorage.getItem('posPinFails')) || { count: 0, until: 0 }; }
@@ -557,30 +616,33 @@ function clearWrongPins() {
 // Signed in with the shop email: any profile still on the starting PIN (or another
 // easy one like 0000) must get a new PIN before it can be used at the till.
 let startingPinsChecked = false;
+let pinsReady = Promise.resolve(); // old typed PINs finish turning into hashes
 function checkStartingPins() {
   if (startingPinsChecked || isPinLocked() || !systemUsers.length) return;
   startingPinsChecked = true;
-  setTimeout(replaceStartingPins, 600); // let the screen appear first
+  pinsReady.then(() => setTimeout(replaceStartingPins, 600)); // let the screen appear first
 }
 
-function replaceStartingPins() {
-  const weakUsers = systemUsers.filter(u => u.pin && (u.pin === STARTING_PIN || pinProblem(u.pin)));
+async function replaceStartingPins() {
+  const weakUsers = systemUsers.filter(u => u.weakPin);
   for (const u of weakUsers) {
-    let message = `The profile "${u.name}" (${u.role}) uses the PIN ${u.pin}, which is too easy to guess.\n\nChoose a new PIN for it (at least 4 characters):`;
+    let message = `The profile "${u.name}" (${u.role}) has a PIN that is too easy to guess (like 1234 or 0000).\n\nChoose a new PIN for it (at least 4 characters):`;
     while (true) {
       const newPin = prompt(message);
       if (newPin === null) {
-        alert(u.pin === STARTING_PIN
-          ? `"${u.name}" can't log in with a PIN until it has a new one. You'll be asked again next time you sign in with the shop email.`
-          : `"${u.name}" keeps its PIN for now. You'll be asked again next time you sign in with the shop email.`);
+        alert(`"${u.name}" keeps its old PIN for now (the starting PIN 1234 never works at the till). You'll be asked again next time you sign in with the shop email.`);
         return;
       }
       const problem = pinProblem(newPin.trim());
       if (!problem) {
-        u.pin = newPin.trim();
-        db.collection('users').doc(u.id).update({ pin: u.pin })
-          .catch(e => alert(`Could not save the new PIN for "${u.name}": ${e.message}`));
-        alert(`New PIN saved for "${u.name}".`);
+        try {
+          const record = await pinRecord(newPin.trim());
+          await commitOrQueue(db.batch().update(db.collection('users').doc(u.id), record), `The new PIN for "${u.name}"`);
+          Object.assign(u, record);
+          alert(`New PIN saved for "${u.name}".`);
+        } catch (e) {
+          alert(`Could not save the new PIN for "${u.name}": ${e.message}`);
+        }
         break;
       }
       message = problem + "\n\nChoose a new PIN for " + u.name + ":";
@@ -619,17 +681,32 @@ function enterAsOwner() {
   refreshSuperAdminNav();
 }
 
-function processLogin() {
+let pinCheckRunning = false;
+async function processLogin() {
   const userId = document.getElementById('loginUserSelect').value;
   const pin = document.getElementById('loginPassword').value;
 
   if(!userId || !pin) return alert("Please select a profile and enter your PIN.");
   const locked = pinLockMessage();
   if (locked) return alert(locked);
+  if (pinCheckRunning) return; // a double tap must not count as two tries
 
   const user = systemUsers.find(u => u.id === userId);
+  let correct = false;
+  pinCheckRunning = true;
+  const loginBtn = document.getElementById('loginBtn');
+  const loginBtnText = loginBtn ? loginBtn.textContent : '';
+  if (loginBtn) { loginBtn.disabled = true; loginBtn.textContent = 'Checking…'; }
+  try {
+    correct = !!user && await pinMatches(user, pin);
+  } catch (e) {
+    return alert("Could not check the PIN on this device: " + e.message);
+  } finally {
+    pinCheckRunning = false;
+    if (loginBtn) { loginBtn.disabled = false; loginBtn.textContent = loginBtnText; }
+  }
 
-  if(user && user.pin === pin) {
+  if(correct) {
     if (pin === STARTING_PIN) {
       document.getElementById('loginPassword').value = '';
       return alert("This profile still has the starting PIN 1234, which anyone could guess.\n\nThe shop owner must sign in with the shop email once and choose a new PIN.");
@@ -916,7 +993,7 @@ async function uiAddUser() {
 
   try {
     // ⚡ tenantId ties the staff member to this shop, so the login list (filtered by tenantId) can find them
-    await db.collection('users').add({ name: name, pin: pin, role: role, branch: branch, tenantId: currentUser.uid, addedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    await db.collection('users').add({ name: name, role: role, branch: branch, tenantId: currentUser.uid, addedAt: firebase.firestore.FieldValue.serverTimestamp(), ...(await pinRecord(pin)) });
     if(document.getElementById('newUserName')) document.getElementById('newUserName').value = "";
     if(document.getElementById('newUserPassword')) document.getElementById('newUserPassword').value = "";
     await initializeSystemData(currentUser.uid);
