@@ -25,7 +25,7 @@ function isSuperAdminEmail(email) {
 
 // Steady Core's own WhatsApp number, shown to shops waiting for approval or suspended.
 // Digits only with the country code, e.g. "263771234567". Leave empty to hide the button.
-const STEADY_SUPPORT_WHATSAPP = "";
+const STEADY_SUPPORT_WHATSAPP = "263776001822";
 
 // Turns a phone number as typed (e.g. "077 123 4567" or "+263 77...") into a wa.me link.
 // A number starting with 0 is taken to be Zimbabwean.
@@ -300,7 +300,12 @@ function showAccountStatus(kind, tenant, detail) {
   const support = document.getElementById('accountStatusWhatsApp');
   const supportLink = STEADY_SUPPORT_WHATSAPP ? whatsappLink(STEADY_SUPPORT_WHATSAPP) : '';
   support.style.display = supportLink && kind !== 'verify' ? '' : 'none';
-  if (supportLink) support.href = supportLink;
+  if (supportLink) {
+    // Start the chat with who is writing, so Steady Core can find the shop straight away
+    const shop = tenant ? [tenant.businessName, tenant.email].filter(Boolean).join(', ') : '';
+    const text = `Hello Steady Core, I need help with my Steady Core POS account${shop ? ' (' + shop + ')' : ''}.`;
+    support.href = supportLink + '?text=' + encodeURIComponent(text);
+  }
 
   document.getElementById('accountStatusVerify').style.display = kind === 'verify' ? '' : 'none';
   document.getElementById('account-status-overlay').style.display = 'flex';
