@@ -1,0 +1,10 @@
+{
+  "name": "steady-core-pos",
+  "private": true,
+  "description": "Steady Core POS. The app itself needs no build; this file only installs what the WhatsApp assistant (netlify/functions) needs.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "firebase-admin": "^14.7.0"
+  }
+}

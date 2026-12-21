@@ -2,3 +2,8 @@
 /firestore.rules                      /index.html  404!
 /IntraCore-OmniStore.code-workspace   /index.html  404!
 /_redirects                           /index.html  404!
+/netlify/*                            /index.html  404!
+/package.json                         /index.html  404!
+/package-lock.json                    /index.html  404!
+/node_modules/*                       /index.html  404!
+/.gitignore                           /index.html  404!

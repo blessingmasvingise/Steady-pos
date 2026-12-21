@@ -1323,6 +1323,7 @@
             <button class="settings-tab" onclick="openSettingsTab('set-staff', this)">👥 Staff &amp; Roles</button>
             <button class="settings-tab" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
             <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
           </div>
 
           <div class="settings-content-area">
@@ -1464,6 +1465,27 @@
                 </div>
               </div>
               <button class="btn-primary" id="saveRatesBtn" onclick="saveExchangeRates()" style="width: 100%; background: #3b82f6;">Update System Currency</button>
+            </div>
+
+            <div id="set-whatsapp" class="settings-panel card futuristic-card" style="border-top: 5px solid #16a34a !important;">
+              <h3>WhatsApp Reports</h3>
+              <p style="margin-top: 8px; color: var(--text-muted);">Get today's sales, low stock, debtors and laybys on WhatsApp. Only the phones you connect here get this shop's reports.</p>
+              <div id="waOff" style="display: none; margin-top: 15px; padding: 14px; border-radius: 8px; background: #f1f5f9; color: #475569;">
+                The WhatsApp assistant isn't switched on yet. Steady Core will let you know when it is.
+              </div>
+              <div id="waOn">
+                <button class="btn-primary" id="waConnectBtn" onclick="createWhatsAppCode()" style="width: 100%; margin-top: 15px; background: #16a34a;">📱 Connect a phone</button>
+                <div id="waCodeBox" style="display: none; margin-top: 15px; padding: 18px; border-radius: 10px; background: #f0fdf4; border: 1px solid #86efac; text-align: center;">
+                  <div style="color: #166534;">On the phone you want to connect, send this code on WhatsApp to <b id="waNumber"></b>:</div>
+                  <div id="waCode" style="font-size: 2.4rem; font-weight: 800; letter-spacing: 6px; color: #14532d; margin: 10px 0;"></div>
+                  <div style="font-size: 0.85rem; color: #166534;">The code works once, for 15 minutes.</div>
+                  <a id="waSendLink" href="#" target="_blank" rel="noopener" style="display: inline-block; margin-top: 12px; padding: 10px 16px; border-radius: 8px; background: #16a34a; color: white; font-weight: bold; text-decoration: none;">💬 Open WhatsApp with the code</a>
+                </div>
+                <h3 style="font-size: 1rem; margin-top: 22px;">Connected phones</h3>
+                <ul id="waLinkList" style="list-style: none; padding: 0;">
+                  <li style="color: gray;">Loading...</li>
+                </ul>
+              </div>
             </div>
 
           </div>

@@ -4,7 +4,7 @@
 
 // ⚡ THE RELEASE TRAIN: When you push updates between the 16th and 20th, 
 // simply change this version number (e.g., 'v3.1') to force client phones to download the new code.
-const CACHE_NAME = 'steady-core-pos-cache-v24';
+const CACHE_NAME = 'steady-core-pos-cache-v25';
 
 // The files we want to save permanently to the phone's memory
 const ASSETS_TO_CACHE = [

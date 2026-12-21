@@ -27,6 +27,10 @@ function isSuperAdminEmail(email) {
 // Digits only with the country code, e.g. "263771234567". Leave empty to hide the button.
 const STEADY_SUPPORT_WHATSAPP = "263776001822";
 
+// The WhatsApp reports assistant's own number (digits with the country code). Until it is
+// set, Admin Settings → WhatsApp says the assistant isn't switched on yet.
+const STEADY_ASSISTANT_WHATSAPP = "";
+
 // Turns a phone number as typed (e.g. "077 123 4567" or "+263 77...") into a wa.me link.
 // A number starting with 0 is taken to be Zimbabwean.
 function whatsappLink(phone) {
@@ -798,6 +802,95 @@ async function forgotPassword() {
     else alert("Could not send the reset link: " + e.message);
   } finally {
     btn.disabled = false;
+  }
+}
+
+// ==========================================
+// WHATSAPP REPORTS ASSISTANT (Admin Settings → WhatsApp)
+// ==========================================
+// The owner creates a 6-digit code here and sends it from their phone to the assistant number.
+// The assistant (netlify/functions/whatsapp.mjs) then links that phone to this shop.
+let stopWaLinkListener = null;
+let waLinkCount = 0;
+
+function loadWhatsAppPanel() {
+  const on = !!STEADY_ASSISTANT_WHATSAPP;
+  document.getElementById('waOff').style.display = on ? 'none' : '';
+  document.getElementById('waOn').style.display = on ? '' : 'none';
+  if (!on || !currentTenantId() || stopWaLinkListener) return;
+
+  const list = document.getElementById('waLinkList');
+  // Live, so a phone shows up here the moment it sends its code
+  stopWaLinkListener = db.collection('waLinks').where('tenantId', '==', currentTenantId()).onSnapshot(snap => {
+    if (snap.size > waLinkCount && document.getElementById('waCodeBox').style.display !== 'none') {
+      document.getElementById('waCodeBox').style.display = 'none';
+    }
+    waLinkCount = snap.size;
+    if (snap.empty) {
+      list.innerHTML = '<li style="color: gray;">No phones connected yet.</li>';
+      return;
+    }
+    list.innerHTML = snap.docs.map(doc => {
+      const d = doc.data({ serverTimestamps: 'estimate' });
+      const when = d.linkedAt && d.linkedAt.toDate ? d.linkedAt.toDate().toLocaleString() : '';
+      const phone = doc.id.replace(/\D/g, '');
+      return `<li style="padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+          <span><strong>+${phone}</strong><br><small style="color: gray;">Connected ${escapeHtml(when)}${d.linkedBy ? ' · code made by ' + escapeHtml(d.linkedBy) : ''}</small></span>
+          <button onclick="removeWhatsAppLink('${phone}')" style="background: none; border: 1px solid #ef4444; color: #ef4444; border-radius: 6px; padding: 6px 10px; cursor: pointer;">Remove</button>
+        </li>`;
+    }).join('');
+  }, error => {
+    list.innerHTML = `<li style="color: #ef4444;">Could not load the connected phones: ${escapeHtml(error.message)}</li>`;
+    stopWaLinkListener = null;
+  });
+}
+
+async function createWhatsAppCode() {
+  if (currentUserRole !== "Admin") return alert("Only an Admin can connect phones to the shop's reports.");
+  if (!currentTenantId()) return alert("You must be signed in with the shop email, not just a PIN.");
+  if (!navigator.onLine) return alert("Connecting a phone needs an internet connection.");
+
+  const btn = document.getElementById('waConnectBtn');
+  btn.disabled = true;
+  btn.textContent = 'Creating a code...';
+  try {
+    let code = null;
+    // A code another shop happens to be using is refused by the database: pick another
+    for (let tries = 0; tries < 3 && !code; tries++) {
+      const candidate = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+      try {
+        await db.collection('waLinkCodes').doc(candidate).set({
+          tenantId: currentTenantId(),
+          expiresAt: firebase.firestore.Timestamp.fromMillis(Date.now() + 15 * 60000),
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          createdBy: loggedInUser
+        });
+        code = candidate;
+      } catch (e) {
+        if (e.code !== 'permission-denied') throw e;
+      }
+    }
+    if (!code) throw new Error("Check that this device's date and time are correct, then try again.");
+
+    document.getElementById('waCode').textContent = code.slice(0, 3) + ' ' + code.slice(3);
+    document.getElementById('waNumber').textContent = '+' + STEADY_ASSISTANT_WHATSAPP;
+    document.getElementById('waSendLink').href = `https://wa.me/${STEADY_ASSISTANT_WHATSAPP}?text=${encodeURIComponent('LINK ' + code)}`;
+    document.getElementById('waCodeBox').style.display = '';
+  } catch (e) {
+    alert("Could not create a code: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '📱 Connect a phone';
+  }
+}
+
+async function removeWhatsAppLink(phone) {
+  if (currentUserRole !== "Admin") return alert("Only an Admin can remove connected phones.");
+  if (!confirm(`Stop sending this shop's reports to +${phone}?`)) return;
+  try {
+    await db.collection('waLinks').doc(phone).delete();
+  } catch (e) {
+    alert("Could not remove the phone: " + e.message);
   }
 }
 
