@@ -22,12 +22,24 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // ---------- Tills (Admin Settings → Tills & Devices) ----------
+    // A linked till signs in as its shop, with a `deviceId` in its sign-in
+    // (netlify/functions/device-link.mjs). It may only work while its record in `devices`
+    // exists: removing the till in the POS cuts it off at once.
+    function isTill() {
+      return 'deviceId' in request.auth.token;
+    }
+
+    function tillOk() {
+      return !isTill() || exists(/databases/$(database)/documents/devices/$(request.auth.token.deviceId));
+    }
+
     // ---------- Steady Core super admins (Super Admin module in the POS) ----------
 
     // The same list is in app.js (STEADY_SUPER_ADMINS): change both together.
     // The email must be confirmed, so nobody else can register one of these addresses and get in.
     function isSuperAdmin() {
-      return signedIn() && request.auth.token.email != null
+      return signedIn() && !isTill() && request.auth.token.email != null
           && request.auth.token.email_verified == true
           && request.auth.token.email.lower() in ['makwavararatm@gmail.com',
                                                   'blessingmasvingise22@gmail.com'];
@@ -43,7 +55,7 @@ service cloud.firestore {
     function shopActive() {
       let path = /databases/$(database)/documents/tenants/$(request.auth.uid);
       let tenant = get(path).data;
-      return exists(path) && tenant.status == 'active'
+      return exists(path) && tillOk() && tenant.status == 'active'
           && (tenant.get('billingExempt', false) == true
               || (tenant.get('paidUntil', null) is timestamp
                   && tenant.paidUntil + duration.value(3, 'd') > request.time));
@@ -68,7 +80,7 @@ service cloud.firestore {
     // ---------- Client shop accounts ----------
     match /tenants/{tenantId} {
       // A shop may read its own status; Steady Core admins see every shop
-      allow get: if signedIn() && (request.auth.uid == tenantId || isSuperAdmin());
+      allow get: if signedIn() && ((request.auth.uid == tenantId && tillOk()) || isSuperAdmin());
       allow list: if isSuperAdmin();
 
       // A new shop registers itself on the free trial. Its trial end is filled in straight after
@@ -88,7 +100,7 @@ service cloud.firestore {
       // The shop itself may only note when it last opened the app, and set its trial end once:
       // exactly 5 days (TRIAL_DAYS) after it registered.
       allow update: if isSuperAdmin()
-                    || (signedIn() && request.auth.uid == tenantId
+                    || (signedIn() && request.auth.uid == tenantId && tillOk()
                         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']))
                     || (signedIn() && request.auth.uid == tenantId
                         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paidUntil'])
@@ -104,14 +116,14 @@ service cloud.firestore {
     // Paynow payments: written only by the payment function (netlify/functions/billing.mjs).
     // A shop can look at its own, even after its plan has run out.
     match /payments/{paymentId} {
-      allow get, list: if isSuperAdmin() || (signedIn() && resource.data.tenantId == request.auth.uid);
+      allow get, list: if isSuperAdmin() || (signedIn() && tillOk() && resource.data.tenantId == request.auth.uid);
     }
 
     // "I sent EcoCash myself": the shop says what it sent, and Steady Core checks its EcoCash
     // messages and confirms or rejects it in Super Admin. Works after the plan has run out.
     match /paymentClaims/{claimId} {
-      allow get, list: if isSuperAdmin() || (signedIn() && resource.data.tenantId == request.auth.uid);
-      allow create: if signedIn()
+      allow get, list: if isSuperAdmin() || (signedIn() && tillOk() && resource.data.tenantId == request.auth.uid);
+      allow create: if signedIn() && tillOk()
                     && request.resource.data.keys().hasOnly(['tenantId', 'businessName', 'email', 'plan', 'branches', 'amount',
                                                              'ecocashReference', 'senderPhone', 'status', 'createdAt'])
                     && request.resource.data.tenantId == request.auth.uid
@@ -127,6 +139,28 @@ service cloud.firestore {
                     && request.resource.data.status == 'pending'
                     && request.resource.data.createdAt == request.time;
       allow update: if isSuperAdmin();
+    }
+
+    // ---------- Linking tills ----------
+    // Only the owner (signed in with the shop email, not a till) creates a one-time code;
+    // the device-link function uses it up and adds the till to `devices`.
+    match /deviceLinkCodes/{code} {
+      allow create: if ownsIncoming() && !isTill()
+                    && request.resource.data.keys().hasOnly(['tenantId', 'name', 'expiresAt', 'createdAt', 'createdBy'])
+                    && request.resource.data.name is string && request.resource.data.name.size() <= 40
+                    && request.resource.data.expiresAt is timestamp
+                    && request.resource.data.expiresAt <= request.time + duration.value(20, 'm');
+      allow delete: if ownsExisting() && !isTill();
+    }
+
+    // The shop's tills. A till may check that its own record still exists (so it knows when it
+    // has been removed) and note when it was last used. Only the owner removes tills.
+    match /devices/{deviceId} {
+      allow get: if signedIn() && (resource == null || resource.data.tenantId == request.auth.uid);
+      allow list: if ownsExisting();
+      allow update: if ownsExisting() && isTill() && request.auth.token.deviceId == deviceId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']);
+      allow delete: if ownsExisting() && !isTill();
     }
 
     // ---------- WhatsApp reports assistant ----------

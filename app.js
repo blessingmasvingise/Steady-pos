@@ -76,6 +76,7 @@ var offlineQueue = JSON.parse(localStorage.getItem('smartMisOfflineQueue')) || [
 var globalExchangeRates = { "ZiG": 13.56, "Swipe": 15.0, "EcoCash": 15.0 }; 
 var globalBaseSymbol = "$"; 
 var globalCreditRules = []; // ⚡ Stores Admin-approved credit packages
+var currentDeviceId = null;  // set when this device is signed in as a linked till (see TILLS & DEVICES)
 
 // 🛡️ The Ultimate Virus Killer for "undefined" currency symbol
 if (globalBaseSymbol === "undefined" || !globalBaseSymbol) { globalBaseSymbol = "$"; }
@@ -100,6 +101,9 @@ window.addEventListener('offline', updateNetworkStatus);
 firebase.auth().onAuthStateChanged(async (user) => {
   if (user) {
     console.log("Steady Core POS Authorized for Tenant:", user.uid);
+
+    // A linked till always works on staff PINs
+    await noteTillSession(user);
 
     // 0. Back from Paynow's payment page: see how the payment went first
     await finishReturnedPayment();
@@ -127,6 +131,7 @@ firebase.auth().onAuthStateChanged(async (user) => {
     }, 1000);
 
   } else {
+    currentDeviceId = null;
     console.log("Awaiting Authorization or Offline PIN...");
     // The user is not fully logged in to Firebase yet.
     // The UI remains locked. Do NOT fetch Firestore data here.
@@ -169,7 +174,7 @@ async function runShopAccessCheck(user) {
   }
 
   let tenant = snap.exists ? snap.data() : null;
-  const superAdmin = isSuperAdminEmail(user.email);
+  const superAdmin = isSuperAdminEmail(user.email) && !isTillDevice(); // a till never acts as Steady Core
 
   // Steady Core's super admins always get in (once their email is confirmed): open their own shop if needed
   if (superAdmin && navigator.onLine && await confirmSuperAdminEmail(user)) {
@@ -359,8 +364,10 @@ function recheckShopAccess() {
 // Fully signs the shop account out of this device (the normal Log Out only locks the till)
 async function signOutShopAccount() {
   if (stopTenantListener) { stopTenantListener(); stopTenantListener = null; }
+  if (stopThisTillWatch) { stopThisTillWatch(); stopThisTillWatch = null; }
   accessCheck = null;
   localStorage.removeItem('posPinLocked');
+  localStorage.removeItem('scDeviceId');
   await firebase.auth().signOut();
   location.reload();
 }
@@ -964,8 +971,9 @@ function updateBranchDropdowns() {
 
 // ⚡ PIN mode: switched on by Log Out or a PIN login, and off by signing in with the shop's email.
 // It is remembered on the device so that refreshing the page still asks for a PIN.
+// The till is on staff PINs: after Log Out, and always on a linked till
 function isPinLocked() {
-  return localStorage.getItem('posPinLocked') === 'yes';
+  return localStorage.getItem('posPinLocked') === 'yes' || !!currentDeviceId;
 }
 
 // ---------- PIN safety ----------
@@ -1192,13 +1200,20 @@ function toggleLoginView(view) {
   const registerView = document.getElementById('email-register-view');
   const emailView = document.getElementById('email-auth-view');
   const pinView = document.getElementById('pin-auth-view');
+  const linkView = document.getElementById('link-auth-view');
 
   if (registerView) registerView.style.display = 'none';
   if (emailView) emailView.style.display = 'none';
   if (pinView) pinView.style.display = 'none';
+  if (linkView) linkView.style.display = 'none';
 
-  if (view === 'pin' && pinView) {
+  if (view === 'link' && linkView) {
+    linkView.style.display = 'block';
+  } else if (view === 'pin' && pinView) {
     pinView.style.display = 'block';
+    // Staff profiles only come once the device is signed in to a shop (linked, or with the shop email)
+    const notLinked = document.getElementById('pinNotLinked');
+    if (notLinked) notLinked.style.display = firebase.auth().currentUser || localStorage.getItem('posPinLocked') === 'yes' ? 'none' : '';
   } else if (view === 'register' && registerView) {
     registerView.style.display = 'block';
   } else if (emailView) {
@@ -1336,6 +1351,176 @@ async function removeWhatsAppLink(phone) {
     await db.collection('waLinks').doc(phone).delete();
   } catch (e) {
     alert("Could not remove the phone: " + e.message);
+  }
+}
+
+// ==========================================
+// TILLS & DEVICES (Admin Settings → Tills & Devices)
+// ==========================================
+// The owner, signed in with the shop email, creates a one-time code for a new device. On that device
+// someone chooses "Link this device" on the login screen and types the code; the device-link function
+// (netlify/functions/device-link.mjs) signs it in to the shop as a till. A till always opens on the staff
+// PIN screen, so several people can share it, each with their own PIN. Removing a till here cuts it off
+// at once: the Firestore rules only let a till in while its record in `devices` exists.
+
+const TILL_CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // same as device-link.mjs
+let stopTillListener = null;
+let stopThisTillWatch = null;
+let tillCount = 0;
+
+// This device signed in as a till (not with the shop email)
+function isTillDevice() {
+  return !!currentDeviceId;
+}
+
+// Called on every sign-in: notes whether this is a till, and if so keeps it on the PIN screen
+async function noteTillSession(user) {
+  let claims = {};
+  try { claims = (await user.getIdTokenResult()).claims; } catch (e) { console.warn('Could not read the sign-in:', e.message); }
+  currentDeviceId = claims.deviceId || null;
+  if (!currentDeviceId) { localStorage.removeItem('scDeviceId'); return; }
+  localStorage.setItem('scDeviceId', currentDeviceId);
+  localStorage.setItem('posPinLocked', 'yes');
+  watchThisTill();
+}
+
+// If the owner removes this till, sign it out straight away
+function watchThisTill() {
+  if (stopThisTillWatch || !currentDeviceId) return;
+  const ref = db.collection('devices').doc(currentDeviceId);
+  let noted = false;
+  stopThisTillWatch = ref.onSnapshot(doc => {
+    if (doc.metadata.fromCache) return; // only trust the server's answer
+    if (!doc.exists) {
+      alert("This device has been removed from the shop's tills, so it has been signed out.\n\nTo use it again, ask the shop owner for a new link code.");
+      signOutShopAccount();
+      return;
+    }
+    if (!noted && navigator.onLine) {
+      noted = true;
+      ref.update({ lastSeenAt: firebase.firestore.FieldValue.serverTimestamp() }).catch(() => {});
+    }
+  }, err => console.warn('Could not check this till:', err.message));
+}
+
+// ---------- On the new device: the login screen ----------
+async function linkThisDevice() {
+  const input = document.getElementById('linkCodeInput');
+  const code = input.value.toUpperCase().replace(/[\s-]+/g, '');
+  if (code.length !== 8) return alert("Type the 8-character code from the shop owner's screen.");
+  if (!navigator.onLine) return alert("Linking a device needs an internet connection. Connect and try again.");
+
+  const btn = document.getElementById('linkCodeBtn');
+  btn.disabled = true;
+  btn.textContent = 'Linking…';
+  try {
+    const res = await fetch('/api/device-link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code })
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) throw new Error(data.error || `The server answered ${res.status}. Try again in a minute.`);
+
+    // A till always starts on the PIN screen
+    localStorage.setItem('posPinLocked', 'yes');
+    localStorage.setItem('scDeviceId', data.deviceId);
+    input.value = '';
+    await firebase.auth().signInWithCustomToken(data.token);
+    alert(`✅ This device is now "${data.deviceName}"${data.shopName ? ' for ' + data.shopName : ''}.\n\nStaff can now choose their name and enter their PIN.`);
+  } catch (e) {
+    alert("Could not link this device: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Link this device';
+  }
+}
+
+// ---------- On the owner's device: Admin Settings → Tills & Devices ----------
+function loadTillsPanel() {
+  const owner = !isTillDevice();
+  document.getElementById('tillOwnerOnly').style.display = owner ? '' : 'none';
+  document.getElementById('tillOnTill').style.display = owner ? 'none' : '';
+  if (!currentTenantId() || stopTillListener) return;
+
+  const list = document.getElementById('tillList');
+  // Live, so a device shows up here the moment it is linked
+  stopTillListener = db.collection('devices').where('tenantId', '==', currentTenantId()).onSnapshot(snap => {
+    if (snap.size > tillCount && document.getElementById('tillCodeBox').style.display !== 'none') {
+      document.getElementById('tillCodeBox').style.display = 'none';
+    }
+    tillCount = snap.size;
+    if (snap.empty) {
+      list.innerHTML = '<li style="color: gray;">No tills linked yet.</li>';
+      return;
+    }
+    const devices = snap.docs.map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    list.innerHTML = devices.map(d => {
+      const linked = d.linkedAt && d.linkedAt.toDate ? d.linkedAt.toDate().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+      const thisOne = d.id === currentDeviceId ? ' <b style="color: var(--sc-cyan);">(this device)</b>' : '';
+      return `<li style="padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+          <span><strong>🖥️ ${escapeHtml(d.name || 'Till')}</strong>${thisOne}<br><small style="color: gray;">Linked ${escapeHtml(linked)}${d.linkedBy ? ' by ' + escapeHtml(d.linkedBy) : ''} · last used ${escapeHtml(saFmtAgo(d.lastSeenAt).toLowerCase())}</small></span>
+          ${owner ? `<button onclick="removeTill('${escapeHtml(d.id)}')" style="background: none; border: 1px solid #ef4444; color: #ef4444; border-radius: 6px; padding: 6px 10px; cursor: pointer;">Remove</button>` : ''}
+        </li>`;
+    }).join('');
+  }, error => {
+    list.innerHTML = `<li style="color: #ef4444;">Could not load the tills: ${escapeHtml(error.message)}</li>`;
+    stopTillListener = null;
+  });
+}
+
+async function createTillCode() {
+  if (isTillDevice()) return alert("Only the shop owner, signed in with the shop email, can link new devices.");
+  if (currentUserRole !== "Admin") return alert("Only an Admin can link devices to the shop.");
+  if (!currentTenantId()) return alert("You must be signed in with the shop email.");
+  if (!navigator.onLine) return alert("Linking a device needs an internet connection.");
+  const name = document.getElementById('tillNameInput').value.trim();
+  if (!name) return alert('Give the device a name, e.g. "Till 1" or "Mbare counter".');
+
+  const btn = document.getElementById('tillCodeBtn');
+  btn.disabled = true;
+  btn.textContent = 'Creating a code...';
+  try {
+    let code = null;
+    for (let tries = 0; tries < 3 && !code; tries++) {
+      const bytes = crypto.getRandomValues(new Uint8Array(8));
+      const candidate = Array.from(bytes, b => TILL_CODE_LETTERS[b % TILL_CODE_LETTERS.length]).join('');
+      try {
+        await db.collection('deviceLinkCodes').doc(candidate).set({
+          tenantId: currentTenantId(),
+          name: name.slice(0, 40),
+          expiresAt: firebase.firestore.Timestamp.fromMillis(Date.now() + 15 * 60000),
+          createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+          createdBy: loggedInUser
+        });
+        code = candidate;
+      } catch (e) {
+        if (e.code !== 'permission-denied') throw e;
+      }
+    }
+    if (!code) throw new Error("Check that this device's date and time are correct, then try again.");
+
+    document.getElementById('tillCode').textContent = code.slice(0, 4) + '-' + code.slice(4);
+    document.getElementById('tillCodeName').textContent = name;
+    document.getElementById('tillCodeBox').style.display = '';
+    document.getElementById('tillNameInput').value = '';
+  } catch (e) {
+    alert("Could not create a code: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔗 Create link code';
+  }
+}
+
+async function removeTill(id) {
+  if (isTillDevice()) return alert("Only the shop owner, signed in with the shop email, can remove tills.");
+  if (!confirm("Remove this till?\n\nIt is signed out straight away and can't open the shop again until it is linked with a new code. Sales it made offline and hasn't uploaded yet will not upload.")) return;
+  try {
+    await db.collection('devices').doc(id).delete();
+  } catch (e) {
+    alert("Could not remove the till: " + e.message);
   }
 }
 
@@ -5218,7 +5403,7 @@ let saStopReview = null;
 // This device is signed in with a super admin email
 function canSeeSuperAdmin() {
   const u = firebase.auth().currentUser;
-  return !!u && isSuperAdminEmail(u.email);
+  return !!u && !isTillDevice() && isSuperAdminEmail(u.email); // never on a linked till
 }
 
 // ...and the person at the till is the owner (email sign-in) or on an Admin PIN

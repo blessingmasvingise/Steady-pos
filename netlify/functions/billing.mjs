@@ -15,9 +15,8 @@
 //                          accepts its owner's email here
 //   FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY   the same ones the WhatsApp assistant uses
 
-import { initializeApp, cert, getApps } from 'firebase-admin/app';
-import { getFirestore, FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { firestore, adminAuth, FIREBASE_SETTINGS } from '../shared/firebase.mjs';
 import { PLANS, MAX_BRANCHES, monthlyPrice, newPaidUntil } from '../billing/plans.mjs';
 import { createPaynow } from '../billing/paynow.mjs';
 
@@ -29,7 +28,7 @@ export default async (req, _context, deps = {}) => {
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
 
   const missing = ['PAYNOW_INTEGRATION_ID', 'PAYNOW_INTEGRATION_KEY']
-    .concat(deps.db ? [] : ['FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY']).filter(k => !env[k]);
+    .concat(deps.db ? [] : FIREBASE_SETTINGS).filter(k => !env[k]);
   if (missing.length) {
     console.error('Plan payments are not set up. Missing:', missing.join(', '));
     return json({ error: 'Online payments are not switched on yet. Please pay by sending EcoCash, or contact Steady Core.' }, 503);
@@ -49,7 +48,7 @@ export default async (req, _context, deps = {}) => {
   let user;
   try {
     const token = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
-    user = await (deps.verifyToken || (t => getAuth().verifyIdToken(t)))(token);
+    user = await (deps.verifyToken || (t => adminAuth(env).verifyIdToken(t)))(token);
   } catch (e) {
     return json({ error: 'Please sign in again with the shop email.' }, 401);
   }
@@ -187,23 +186,4 @@ export function localPhone(value) {
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
-}
-
-// Settings pasted with the quotation marks from the key file still work
-function unquote(value) {
-  const v = String(value).trim();
-  return /^".*"$/s.test(v) ? v.slice(1, -1) : v;
-}
-
-function firestore(env) {
-  if (!getApps().length) {
-    initializeApp({
-      credential: cert({
-        projectId: env.FIREBASE_PROJECT_ID || 'steadycore-pos',
-        clientEmail: unquote(env.FIREBASE_CLIENT_EMAIL),
-        privateKey: unquote(env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n')
-      })
-    });
-  }
-  return getFirestore();
 }

@@ -351,15 +351,34 @@
                 Cashier / Staff Login (PIN)
               </button>
 
+              <button onclick="toggleLoginView('link')" style="width: 100%; padding: 14px; margin-top: 10px; font-size: 1rem; border-radius: 8px; background: transparent; border: 2px dashed rgba(255,255,255,0.35); color: #e2e8f0; font-weight: bold; cursor: pointer;">
+                🔗 Link this device as a shop till
+              </button>
+
               <button onclick="toggleLoginView('register')" style="width: 100%; padding: 14px; margin-top: 5px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">
                 Need an account? Register Here
               </button>
             </div>
 
             <!-- ==========================================
+            4. LINK THIS DEVICE AS A TILL (code from Admin Settings → Tills & Devices)
+                 ========================================== -->
+            <div id="link-auth-view" style="display: none; text-align: center;">
+              <p style="color: #cbd5e1; line-height: 1.6; margin-bottom: 20px; text-align: left;">The shop owner creates a code in <b>Admin Settings → Tills &amp; Devices</b>. Type it here once: after that, any of the shop's staff can log in on this device with their own PIN.</p>
+              <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">LINK CODE</div>
+              <input type="text" id="linkCodeInput" placeholder="ABCD-2345" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" class="dark-glass-input" style="margin-bottom: 25px; text-transform: uppercase; letter-spacing: 4px; font-size: 1.3rem; text-align: center;" onkeydown="if (event.key === 'Enter') linkThisDevice()">
+              <button class="btn-primary" id="linkCodeBtn" onclick="linkThisDevice()" style="width: 100%; padding: 16px; font-size: 1.1rem; border-radius: 8px; background-color: var(--sc-cyan); border: none; box-shadow: 0 0 15px rgba(0, 136, 255, 0.4); margin-bottom: 15px;">Link this device</button>
+              <button onclick="toggleLoginView('email')" style="width: 100%; padding: 10px; font-size: 0.9rem; border-radius: 8px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">Back to Admin Login</button>
+            </div>
+
+            <!-- ==========================================
             3. STAFF PIN VIEW
                  ========================================== -->
             <div id="pin-auth-view" style="display: none;">
+              <div id="pinNotLinked" style="display: none; margin-bottom: 18px; padding: 12px 14px; border-radius: 8px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4); color: #e2e8f0; font-size: 0.9rem; line-height: 1.5; text-align: left;">
+                This device isn't linked to a shop yet, so there are no staff to choose from.
+                <button onclick="toggleLoginView('link')" style="display: block; margin-top: 8px; background: none; border: none; padding: 0; color: var(--sc-cyan-bright); font-weight: bold; text-decoration: underline; cursor: pointer;">🔗 Link it with a code from the shop owner</button>
+              </div>
               <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">SELECT PROFILE</div>
               <select id="loginUserSelect" class="dark-glass-input">
                 <option value="" style="background: #1f2937;">Loading profiles...</option>
@@ -1366,6 +1385,7 @@
             <button class="settings-tab" id="tab-set-credit" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
             <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
             <button class="settings-tab" id="tab-set-whatsapp" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-tills', this); loadTillsPanel();">🖥️ Tills &amp; Devices</button>
             <button class="settings-tab" onclick="openBilling()">💎 Plan &amp; Billing</button>
           </div>
 
@@ -1508,6 +1528,29 @@
                 </div>
               </div>
               <button class="btn-primary" id="saveRatesBtn" onclick="saveExchangeRates()" style="width: 100%; background: #3b82f6;">Update System Currency</button>
+            </div>
+
+            <div id="set-tills" class="settings-panel card futuristic-card" style="border-top: 5px solid var(--sc-cyan) !important;">
+              <h3>Tills &amp; Devices</h3>
+              <p style="margin-top: 8px; color: var(--text-muted); line-height: 1.6;">Link a phone, tablet or computer to this shop as a till. Any of your staff can then log in on it with their own PIN, with no shop email or password on the device.</p>
+              <div id="tillOnTill" style="display: none; margin-top: 15px; padding: 14px; border-radius: 8px; background: #f1f5f9; color: #475569;">
+                This device is a linked till. To link or remove devices, sign in with the shop email on the owner's device.
+              </div>
+              <div id="tillOwnerOnly">
+                <div style="display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
+                  <input type="text" id="tillNameInput" maxlength="40" placeholder='Name, e.g. "Till 1 – Mbare"' aria-label="Device name" style="flex: 1; min-width: 200px; padding: 10px; border: 1px solid #ddd; border-radius: 6px;" onkeydown="if (event.key === 'Enter') createTillCode()">
+                  <button class="btn-primary" id="tillCodeBtn" onclick="createTillCode()">🔗 Create link code</button>
+                </div>
+                <div id="tillCodeBox" style="display: none; margin-top: 15px; padding: 18px; border-radius: 10px; background: #f0f9ff; border: 1px solid #7dd3fc; text-align: center;">
+                  <div style="color: #075985;">On the new device, open Steady Core POS, tap <b>🔗 Link this device as a shop till</b> and type this code for <b id="tillCodeName"></b>:</div>
+                  <div id="tillCode" style="font-size: 2.4rem; font-weight: 800; letter-spacing: 6px; color: #0c4a6e; margin: 10px 0; font-family: monospace;"></div>
+                  <div style="font-size: 0.85rem; color: #075985;">The code works once, for 15 minutes.</div>
+                </div>
+              </div>
+              <h3 style="font-size: 1rem; margin-top: 22px;">Linked tills</h3>
+              <ul id="tillList" style="list-style: none; padding: 0;">
+                <li style="color: gray;">Loading...</li>
+              </ul>
             </div>
 
             <div id="set-whatsapp" class="settings-panel card futuristic-card" style="border-top: 5px solid #16a34a !important;">
