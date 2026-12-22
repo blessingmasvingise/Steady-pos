@@ -573,3 +573,38 @@ p#tillOther { color: var(--text-main); font-weight: bold; }
   animation: flopIn 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
   transform-origin: top center; 
 }
+
+/* ==========================================
+   PLANS & BILLING
+   ========================================== */
+/* Screens and options the shop's plan doesn't include (applyPlanToUI in app.js) */
+.plan-locked { display: none !important; }
+
+.plan-banner { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 18px; padding: 12px 16px; border-radius: 10px; background: #e0f2fe; border: 1px solid #7dd3fc; color: #075985; font-weight: 600; font-size: 0.92rem; line-height: 1.5; }
+.plan-banner.warn { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.plan-banner.bad { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+.plan-banner button { padding: 8px 16px; border-radius: 6px; border: none; background: var(--sc-navy); color: white; font-weight: 700; cursor: pointer; white-space: nowrap; }
+
+/* The page resets every margin to 0, which pinned these windows to the top-left corner */
+dialog.sa-dialog { margin: auto; }
+.sa-dialog.bill-dialog { width: min(760px, 96vw); max-height: 94vh; }
+.bill-plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 18px; }
+.bill-plan { display: flex; flex-direction: column; justify-content: flex-start; text-align: left; padding: 14px; border: 2px solid #e2e8f0; border-radius: 12px; background: white; cursor: pointer; font-family: inherit; color: var(--text-main); }
+.bill-plan:hover { border-color: var(--sc-cyan-bright); }
+.bill-plan.on { border-color: var(--sc-cyan); background: #f0f9ff; box-shadow: 0 0 0 3px rgba(0, 136, 255, 0.15); }
+.bill-plan-name { display: block; font-weight: 800; font-size: 1.05rem; color: var(--sc-navy); }
+.bill-plan-price { display: block; font-size: 1.5rem; font-weight: 800; margin: 4px 0 8px; color: var(--sc-navy); }
+.bill-plan-price small { font-size: 0.72rem; font-weight: 600; color: #6b7280; }
+.bill-plan ul { margin: 0; padding-left: 18px; font-size: 0.82rem; color: #475569; line-height: 1.5; }
+.bill-total { font-size: 1.6rem; font-weight: 800; color: var(--sc-navy); padding-top: 4px; }
+.sa-dialog .bill-methods { border: none; padding: 0; margin: 16px 0 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.sa-dialog .bill-methods legend { font-size: 0.78rem; font-weight: 700; color: #6b7280; text-transform: uppercase; margin-bottom: 6px; }
+.sa-dialog .bill-methods label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 14px; border: 1px solid #e2e8f0; border-radius: 8px; text-transform: none; font-size: 0.92rem; color: var(--text-main); cursor: pointer; }
+.sa-dialog .bill-methods input { width: auto; }
+.bill-steps { margin-top: 14px; padding: 12px 14px; background: #f8fafc; border-radius: 8px; line-height: 1.7; font-size: 0.9rem; }
+.bill-claim { margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: #fef3c7; color: #92400e; font-size: 0.9rem; line-height: 1.5; }
+.bill-claim.bad, .bill-msg.bad { color: #b91c1c; }
+.bill-claim.bad { background: #fee2e2; }
+.bill-msg { margin-top: 14px; font-size: 0.95rem; font-weight: 600; color: var(--sc-navy); line-height: 1.5; }
+.bill-msg.good { color: #15803d; }
+@media (max-width: 700px) { .bill-plans { grid-template-columns: 1fr; } }

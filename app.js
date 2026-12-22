@@ -31,6 +31,11 @@ const STEADY_SUPPORT_WHATSAPP = "263776001822";
 // set, Admin Settings → WhatsApp says the assistant isn't switched on yet.
 const STEADY_ASSISTANT_WHATSAPP = "263720202836";
 
+// "I'll send EcoCash myself" in Plan & Billing: Steady Core's EcoCash number (as people type it,
+// e.g. "077 123 4567") and the name EcoCash shows for it. Leave the number empty to hide that option.
+const STEADY_ECOCASH_NUMBER = "0776001822";
+const STEADY_ECOCASH_NAME = "Blessing Masvingise";
+
 // Turns a phone number as typed (e.g. "077 123 4567" or "+263 77...") into a wa.me link.
 // A number starting with 0 is taken to be Zimbabwean.
 function whatsappLink(phone) {
@@ -96,7 +101,10 @@ firebase.auth().onAuthStateChanged(async (user) => {
   if (user) {
     console.log("Steady Core POS Authorized for Tenant:", user.uid);
 
-    // 0. The shop must be approved (and not suspended) by Steady Core before it can open
+    // 0. Back from Paynow's payment page: see how the payment went first
+    await finishReturnedPayment();
+
+    // The shop must be active (not suspended) and its trial or plan not run out
     if (!(await checkShopAccess(user))) return;
     refreshSuperAdminNav();
 
@@ -131,11 +139,11 @@ firebase.auth().onAuthStateChanged(async (user) => {
 // SHOP ACCOUNT STATUS (managed from the Super Admin module, below)
 // ==========================================
 // Every shop has a record in `tenants`, named by its uid, with a status:
-//   pending   — registered, waiting for Steady Core to approve it
-//   active    — open for business
+//   pending   — from before the free trial: waiting for Steady Core to approve it
+//   active    — open for business, while its trial or paid plan lasts (see PLANS & BILLING)
 //   suspended — locked by Steady Core
-// The Firestore rules refuse all shop data unless the status is active; this only
-// shows the shop a clear screen instead of permission errors.
+// The Firestore rules refuse all shop data unless the status is active and the plan has not
+// run out; this only shows the shop a clear screen instead of permission errors.
 
 
 let pendingRegistration = null; // business details from the register form, while the account is created
@@ -169,14 +177,15 @@ async function runShopAccessCheck(user) {
       if (!tenant) {
         tenant = {
           businessName: user.email, email: user.email, whatsapp: '', status: 'active', legacy: false,
-          plan: '', paidUntil: null, notes: 'Steady Core super admin',
+          plan: '', paidUntil: null, billingExempt: true, notes: 'Steady Core super admin',
           createdAt: firebase.firestore.Timestamp.fromDate(new Date(user.metadata.creationTime)),
           approvedAt: firebase.firestore.FieldValue.serverTimestamp(), approvedBy: user.email.toLowerCase()
         };
         await ref.set(tenant);
-      } else if (tenant.status !== 'active') {
-        await ref.update({ status: 'active', updatedAt: firebase.firestore.FieldValue.serverTimestamp(), updatedBy: user.email.toLowerCase() });
+      } else if (tenant.status !== 'active' || tenant.billingExempt !== true) {
+        await ref.update({ status: 'active', billingExempt: true, updatedAt: firebase.firestore.FieldValue.serverTimestamp(), updatedBy: user.email.toLowerCase() });
         tenant.status = 'active';
+        tenant.billingExempt = true;
       }
     } catch (e) {
       console.error("Could not open the super admin's shop:", e);
@@ -186,18 +195,18 @@ async function runShopAccessCheck(user) {
   if (!tenant) {
     if (!navigator.onLine) return true;
 
-    const createdOn = new Date(user.metadata.creationTime);
-    // Every new shop waits for Steady Core to approve it (the switch-over for older shops has ended)
+    // Every new shop opens at once on the free trial (TRIAL_DAYS, every feature switched on)
     tenant = {
       businessName: pendingRegistration ? pendingRegistration.businessName : (user.email || 'Unnamed shop'),
       email: user.email || '',
       whatsapp: pendingRegistration ? pendingRegistration.whatsapp : '',
-      status: 'pending',
+      status: 'active',
       legacy: false,
-      plan: '',
+      plan: 'trial',
       paidUntil: null,
+      branchesPaid: 0,
       notes: '',
-      createdAt: firebase.firestore.Timestamp.fromDate(createdOn)
+      createdAt: firebase.firestore.FieldValue.serverTimestamp()
     };
     try {
       await ref.set(tenant);
@@ -209,9 +218,32 @@ async function runShopAccessCheck(user) {
   }
   pendingRegistration = null;
 
+  // The trial ends TRIAL_DAYS after registering, by the server's clock (the rules check it)
+  if (tenant.plan === 'trial' && !tenant.paidUntil && navigator.onLine) {
+    try {
+      const created = (await ref.get({ source: 'server' })).data().createdAt;
+      const paidUntil = new firebase.firestore.Timestamp(created.seconds + TRIAL_DAYS * 86400, created.nanoseconds);
+      await ref.update({ paidUntil });
+      tenant = Object.assign({}, tenant, { createdAt: created, paidUntil });
+    } catch (e) {
+      console.error("Could not start the free trial:", e);
+      showAccountStatus('error', tenant, e.message);
+      return false;
+    }
+  }
+
   if (tenant.status !== 'active') {
     // A super admin who hasn't confirmed their email yet is asked to do that instead
     showAccountStatus(superAdmin ? 'verify' : tenant.status, tenant);
+    return false;
+  }
+
+  currentTenant = tenant;
+  startPlanWatch();
+  if (billingState(tenant).kind === 'expired') {
+    planLocked = true;
+    showAccountStatus('expired', tenant);
+    watchShopStatus(user.uid); // opens again by itself once a payment is confirmed
     return false;
   }
 
@@ -257,9 +289,10 @@ async function sendVerificationLink(btn) {
 function watchShopStatus(uid) {
   if (stopTenantListener) stopTenantListener();
   stopTenantListener = db.collection('tenants').doc(uid).onSnapshot(doc => {
-    if (doc.exists && doc.data().status !== 'active') {
-      showAccountStatus(doc.data().status, doc.data());
-    }
+    if (!doc.exists) return;
+    if (doc.data().status !== 'active') return showAccountStatus(doc.data().status, doc.data());
+    currentTenant = doc.data();
+    enforcePlan(); // a payment, a plan change, or the plan running out
   }, () => {});
 }
 
@@ -279,6 +312,11 @@ function showAccountStatus(kind, tenant, detail) {
       icon: '✉️',
       title: 'Confirm your email',
       text: 'This is a Steady Core super admin login. Confirm your email address first: send the link, click it in your inbox, then press "Check again".'
+    },
+    expired: {
+      icon: '💳',
+      title: tenant && tenant.plan === 'trial' ? 'Your free trial has ended' : 'Your plan has ended',
+      text: 'Choose a plan and pay to keep using Steady Core POS. Your products, sales and staff are all kept, ready for when you come back.'
     },
     error: {
       icon: '⚠️',
@@ -309,6 +347,7 @@ function showAccountStatus(kind, tenant, detail) {
   }
 
   document.getElementById('accountStatusVerify').style.display = kind === 'verify' ? '' : 'none';
+  document.getElementById('accountStatusPay').style.display = kind === 'expired' ? '' : 'none';
   document.getElementById('account-status-overlay').style.display = 'flex';
 }
 
@@ -324,6 +363,412 @@ async function signOutShopAccount() {
   localStorage.removeItem('posPinLocked');
   await firebase.auth().signOut();
   location.reload();
+}
+
+// ==========================================
+// PLANS & BILLING
+// ==========================================
+// Every shop starts on a 5-day free trial with everything switched on. After that it pays per
+// branch for 30 days at a time, on one of three plans. When the paid-until date passes, the shop
+// can keep selling for 3 more days with a warning, then it is locked until it pays.
+// The Firestore rules (shopActive) enforce the dates; the payment itself is checked and applied
+// on the server (netlify/functions/billing.mjs). The same plan numbers are in
+// netlify/billing/plans.mjs: change both together.
+
+const STEADY_PLANS = {
+  starter:  { name: 'Starter',  price: 10, features: ['Point of Sale & receipts', 'Inventory', 'Sales history', 'Dashboard', 'Staff PINs & offline mode'] },
+  business: { name: 'Business', price: 18, features: ['Everything in Starter', 'Finance & Till', 'Debtors, laybys & credit sales', 'Creditors (supplier bills)', 'Interbranch transfers'] },
+  pro:      { name: 'Pro',      price: 25, features: ['Everything in Business', 'AI Insights', 'WhatsApp reports assistant'] }
+};
+const TRIAL_DAYS = 5;
+const GRACE_DAYS = 3;
+const PERIOD_DAYS = 30;
+const DAY_MS = 86400000;
+
+// The screens each plan opens. Screens not listed here (Super Admin) are not part of any plan.
+const PLAN_VIEWS = {
+  starter: ['dashboard', 'pos', 'inventory', 'history', 'settings'],
+  business: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors'],
+  pro: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors', 'insights']
+};
+// Smaller pieces: 'credit' = layby and credit sales at the till and Credit Packages; 'whatsapp' = the assistant
+const PLAN_EXTRAS = { starter: [], business: ['credit'], pro: ['credit', 'whatsapp'] };
+// The cheapest plan that has each screen or piece, for the "upgrade" message
+function planNeededFor(item) {
+  return ['starter', 'business', 'pro'].find(p => PLAN_VIEWS[p].includes(item) || PLAN_EXTRAS[p].includes(item)) || 'pro';
+}
+
+let currentTenant = null;   // this shop's record in `tenants`, kept live by watchShopStatus
+let planLocked = false;     // the "plan has ended" screen is showing
+let planTimer = null;
+
+function billingStarted(t) {
+  return !!t && (t.billingExempt === true || t.plan === 'trial' || !!STEADY_PLANS[t.plan]);
+}
+
+// { kind: 'exempt' | 'legacy' | 'trial' | 'paid' | 'grace' | 'expired', end, daysLeft }
+function billingState(t, now = Date.now()) {
+  if (!t) return { kind: 'legacy' };
+  if (t.billingExempt === true) return { kind: 'exempt' };
+  if (!billingStarted(t)) return { kind: 'legacy' }; // from before billing: Super Admin moves it on
+  const end = saDate(t.paidUntil);
+  if (!end) return { kind: 'expired', end: null };
+  const left = end.getTime() - now;
+  if (left > 0) return { kind: t.plan === 'trial' ? 'trial' : 'paid', end, daysLeft: Math.ceil(left / DAY_MS) };
+  const graceLeft = end.getTime() + GRACE_DAYS * DAY_MS - now;
+  if (graceLeft > 0) return { kind: 'grace', end, daysLeft: Math.ceil(graceLeft / DAY_MS) };
+  return { kind: 'expired', end };
+}
+
+// The paid plan whose limits apply now, or null when everything is open (trial, exempt, older shops)
+function activePlanId() {
+  const t = currentTenant;
+  return t && !t.billingExempt && STEADY_PLANS[t.plan] ? t.plan : null;
+}
+
+function planAllowsView(view) {
+  const plan = activePlanId();
+  return !plan || !PLAN_VIEWS.pro.includes(view) || PLAN_VIEWS[plan].includes(view);
+}
+
+function planAllows(extra) {
+  const plan = activePlanId();
+  return !plan || PLAN_EXTRAS[plan].includes(extra);
+}
+
+// switchView asks this first: true means "not on this plan", and the upgrade offer is shown
+function planBlocksView(view) {
+  if (planAllowsView(view)) return false;
+  offerUpgrade(view);
+  return true;
+}
+
+function offerUpgrade(item) {
+  const need = STEADY_PLANS[planNeededFor(item)];
+  const now = STEADY_PLANS[activePlanId()];
+  if (confirm(`This is part of the ${need.name} plan. Your shop is on ${now ? now.name : 'a smaller plan'}.\n\nOpen Plan & Billing to upgrade?`)) {
+    openBilling({ plan: planNeededFor(item) });
+  }
+}
+
+function billableBranches() {
+  return Math.max(1, allBranches.filter(b => b !== 'HQ').length);
+}
+
+// Same sum as newPaidUntil in netlify/billing/plans.mjs, to show the new date before paying
+function previewPaidUntil(t, plan, branches, now = Date.now()) {
+  const end = saDate(t && t.paidUntil);
+  let extra = 0;
+  if (end && end.getTime() > now) {
+    const left = end.getTime() - now;
+    if (t.plan === 'trial') extra = left;
+    else if (STEADY_PLANS[t.plan]) {
+      extra = left * (STEADY_PLANS[t.plan].price * Math.max(1, Number(t.branchesPaid) || 1)) / (STEADY_PLANS[plan].price * branches);
+    }
+  }
+  return new Date(now + PERIOD_DAYS * DAY_MS + Math.min(extra, 365 * DAY_MS));
+}
+
+function money(n) {
+  return '$' + Number(n).toFixed(2);
+}
+
+function planLabel(t) {
+  if (!t) return '—';
+  if (t.billingExempt) return 'Steady Core (no charge)';
+  if (t.plan === 'trial') return 'Free trial';
+  if (STEADY_PLANS[t.plan]) return `${STEADY_PLANS[t.plan].name} × ${Math.max(1, Number(t.branchesPaid) || 1)} branch${(Number(t.branchesPaid) || 1) > 1 ? 'es' : ''}`;
+  return t.plan || '—';
+}
+
+// Runs whenever this shop's record changes, and every few minutes as time passes
+function enforcePlan() {
+  if (!currentTenant || currentTenant.status !== 'active') return;
+  const state = billingState(currentTenant);
+  if (state.kind === 'expired') {
+    planLocked = true;
+    showAccountStatus('expired', currentTenant);
+    return;
+  }
+  if (planLocked) { location.reload(); return; } // paid while locked: start afresh with the data
+  applyPlanToUI();
+}
+
+function startPlanWatch() {
+  if (!planTimer) planTimer = setInterval(enforcePlan, 5 * 60 * 1000);
+}
+
+// Hides what the plan doesn't include, and shows the trial / renewal banner
+function applyPlanToUI() {
+  PLAN_VIEWS.pro.forEach(view => {
+    const nav = document.getElementById('nav-' + view);
+    if (nav) nav.classList.toggle('plan-locked', !planAllowsView(view));
+  });
+  const creditTab = document.getElementById('tab-set-credit');
+  if (creditTab) creditTab.classList.toggle('plan-locked', !planAllows('credit'));
+  const waTab = document.getElementById('tab-set-whatsapp');
+  if (waTab) waTab.classList.toggle('plan-locked', !planAllows('whatsapp'));
+
+  const tender = document.getElementById('tenderType');
+  if (tender) {
+    Array.from(tender.options).forEach(o => {
+      if (o.value === 'Layby' || o.value === 'Credit Sale') { o.disabled = !planAllows('credit'); o.hidden = !planAllows('credit'); }
+    });
+    if (tender.selectedOptions[0] && tender.selectedOptions[0].disabled) {
+      tender.selectedIndex = 0;
+      if (typeof toggleLaybyUI === 'function') toggleLaybyUI();
+    }
+  }
+
+  // Someone already on a screen the plan no longer has goes back to the till
+  const open = PLAN_VIEWS.pro.find(v => { const el = document.getElementById('view-' + v); return el && el.style.display === 'block'; });
+  if (open && !planAllowsView(open) && typeof switchView === 'function') switchView('pos');
+
+  renderPlanBanner();
+}
+
+function renderPlanBanner() {
+  const banner = document.getElementById('plan-banner');
+  if (!banner) return;
+  const s = billingState(currentTenant);
+  let text = '', tone = '';
+  if (s.kind === 'trial') {
+    text = `🎁 Free trial: ${s.daysLeft} day${s.daysLeft === 1 ? '' : 's'} left, with every feature switched on. Choose a plan to keep going after ${saFmtDate(s.end)}.`;
+  } else if (s.kind === 'paid' && s.daysLeft <= 5) {
+    text = `Your ${planLabel(currentTenant)} plan ends on ${saFmtDate(s.end)}. Renew now so the tills don't stop.`;
+    tone = 'warn';
+  } else if (s.kind === 'grace') {
+    text = `⚠️ Your ${currentTenant.plan === 'trial' ? 'free trial' : 'plan'} ended on ${saFmtDate(s.end)}. Pay within ${s.daysLeft} day${s.daysLeft === 1 ? '' : 's'} or Steady Core POS will lock.`;
+    tone = 'bad';
+  }
+  banner.style.display = text ? 'flex' : 'none';
+  banner.className = 'plan-banner ' + tone;
+  document.getElementById('planBannerText').textContent = text;
+  document.getElementById('planBannerBtn').textContent = s.kind === 'trial' ? 'Choose a plan' : 'Pay now';
+}
+
+// ---------- The Plan & Billing window ----------
+let billPlan = 'business';
+let billPollTimer = null;
+
+function openBilling(opts = {}) {
+  if (!firebase.auth().currentUser) return alert("Sign in with the shop email first.");
+  const t = currentTenant || {};
+  if (t.billingExempt) return alert("This is a Steady Core shop: it doesn't pay for a plan.");
+  billPlan = opts.plan || (STEADY_PLANS[t.plan] ? t.plan : 'business');
+  document.getElementById('billBranches').value = Math.max(opts.branches || 0, billableBranches(), Number(t.branchesPaid) || 0, 1);
+  document.getElementById('billMsg').textContent = '';
+  document.getElementById('payRef').value = '';
+  if (!document.getElementById('payPhone').value && t.whatsapp) document.getElementById('payPhone').value = t.whatsapp;
+  document.getElementById('billManualOpt').style.display = STEADY_ECOCASH_NUMBER ? '' : 'none';
+
+  const s = billingState(t);
+  const now = {
+    trial: `You're on the free trial until ${saFmtDate(s.end)}.`,
+    paid: `You're on ${planLabel(t)}, paid until ${saFmtDate(s.end)}.`,
+    grace: `Your plan ended on ${saFmtDate(s.end)}. Pay within ${s.daysLeft} day${s.daysLeft === 1 ? '' : 's'} to keep using Steady Core POS.`,
+    expired: 'Your plan has ended. Pay to open Steady Core POS again: your products, sales and staff are all kept.'
+  }[s.kind] || 'Choose a plan for your shop.';
+  document.getElementById('billCurrent').textContent = now + ' Prices are per branch, for 30 days.';
+
+  stopBillPolling();
+  billSetBusy(false);
+  billRender();
+  billShowClaim();
+  document.getElementById('billDialog').showModal();
+}
+
+function billClose() {
+  stopBillPolling();
+  document.getElementById('billDialog').close();
+}
+
+function billMethod() {
+  const el = document.querySelector('input[name="billMethod"]:checked');
+  return el ? el.value : 'ecocash';
+}
+
+function billBranches() {
+  const n = Math.floor(Number(document.getElementById('billBranches').value));
+  return n >= 1 && n <= 50 ? n : 0;
+}
+
+function billChoose(plan) {
+  billPlan = plan;
+  billRender();
+}
+
+function billRender() {
+  document.getElementById('billPlans').innerHTML = Object.entries(STEADY_PLANS).map(([id, p]) => `
+    <button type="button" class="bill-plan${id === billPlan ? ' on' : ''}" aria-pressed="${id === billPlan}" onclick="billChoose('${id}')">
+      <span class="bill-plan-name">${p.name}</span>
+      <span class="bill-plan-price">$${p.price}<small> / branch / 30 days</small></span>
+      <ul>${p.features.map(f => `<li>${escapeHtml(f)}</li>`).join('')}</ul>
+    </button>`).join('');
+
+  const branches = billBranches();
+  const total = branches ? STEADY_PLANS[billPlan].price * branches : 0;
+  document.getElementById('billTotal').textContent = branches ? money(total) : '—';
+  document.getElementById('billUntil').textContent = branches
+    ? `After paying, your shop is on ${STEADY_PLANS[billPlan].name} for ${branches} branch${branches > 1 ? 'es' : ''} until about ${saFmtDate(previewPaidUntil(currentTenant, billPlan, branches))}` +
+      (billingState(currentTenant).kind === 'trial' ? ' (your trial days are kept).' : '.')
+    : 'Enter between 1 and 50 branches.';
+
+  const method = billMethod();
+  document.getElementById('billPhoneWrap').style.display = method === 'ecocash' || method === 'onemoney' ? '' : 'none';
+  document.getElementById('billManualWrap').style.display = method === 'manual' ? '' : 'none';
+  document.getElementById('billWebNote').style.display = method === 'web' ? '' : 'none';
+  document.getElementById('billManualSteps').innerHTML = STEADY_ECOCASH_NUMBER
+    ? `1. On EcoCash, send <b>${money(total)}</b> to <b>${escapeHtml(STEADY_ECOCASH_NUMBER)}</b>${STEADY_ECOCASH_NAME ? ' (' + escapeHtml(STEADY_ECOCASH_NAME) + ')' : ''}.<br>2. Type the reference from the EcoCash SMS below and press Send.<br>3. Steady Core checks it and switches your plan on, usually within a few hours.`
+    : '';
+  document.getElementById('billPayBtn').textContent = method === 'manual' ? 'Send for confirmation' : `Pay ${branches ? money(total) : ''}`;
+}
+
+function billSetBusy(busy) {
+  document.getElementById('billPayBtn').disabled = busy;
+  document.querySelectorAll('#billDialog .bill-plan, #billDialog input').forEach(el => { el.disabled = busy; });
+}
+
+function billSay(text, tone) {
+  const msg = document.getElementById('billMsg');
+  msg.textContent = text;
+  msg.className = 'bill-msg ' + (tone || '');
+}
+
+async function billPay(event) {
+  event.preventDefault();
+  const branches = billBranches();
+  if (!branches) return billSay('Enter between 1 and 50 branches.', 'bad');
+  if (!navigator.onLine) return billSay('Paying needs an internet connection. Connect and try again.', 'bad');
+  const method = billMethod();
+  if (method === 'manual') return billSendClaim(branches);
+
+  billSetBusy(true);
+  billSay(method === 'web' ? 'Opening Paynow…' : 'Starting the payment…');
+  try {
+    const result = await billingApi({ action: 'start', plan: billPlan, branches, method, phone: document.getElementById('payPhone').value });
+    if (result.redirectUrl) {
+      localStorage.setItem('scPendingPayment', result.id);
+      location.href = result.redirectUrl;
+      return;
+    }
+    billSay(`📱 Check your phone: approve the payment of ${money(result.amount)} with your ${method === 'onemoney' ? 'OneMoney' : 'EcoCash'} PIN. This window updates by itself.`);
+    pollPayment(result.id);
+  } catch (e) {
+    billSetBusy(false);
+    billSay(e.message, 'bad');
+  }
+}
+
+async function billingApi(body) {
+  const user = firebase.auth().currentUser;
+  if (!user) throw new Error('Sign in with the shop email first.');
+  const res = await fetch('/api/billing', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await user.getIdToken() },
+    body: JSON.stringify(body)
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error(data.error || `The payment service answered ${res.status}. Try again in a minute.`);
+  return data;
+}
+
+function stopBillPolling() {
+  if (billPollTimer) { clearTimeout(billPollTimer); billPollTimer = null; }
+}
+
+// Asks every 5 seconds for 4 minutes: EcoCash prompts time out well before that
+function pollPayment(id, started = Date.now()) {
+  stopBillPolling();
+  billPollTimer = setTimeout(async () => {
+    let r;
+    try { r = await billingApi({ action: 'check', id }); } catch (e) { r = { status: 'waiting' }; }
+    if (r.status === 'paid') {
+      billSay(`✅ Payment received. Your shop is on ${STEADY_PLANS[r.plan].name} until ${saFmtDate(r.paidUntil)}. Reloading…`, 'good');
+      setTimeout(() => location.reload(), 2500);
+    } else if (r.status === 'failed') {
+      billSetBusy(false);
+      billSay('The payment was cancelled or did not go through. Nothing was charged. You can try again.', 'bad');
+    } else if (r.status === 'review') {
+      billSetBusy(false);
+      billSay('Paynow reported something unusual with this payment. Steady Core will check it and contact you.', 'bad');
+    } else if (Date.now() - started > 4 * 60 * 1000) {
+      billSetBusy(false);
+      billSay("We haven't heard from Paynow yet. If you approved the payment, your plan switches on by itself within a few minutes: reopen this window to check.", 'bad');
+    } else {
+      pollPayment(id, started);
+    }
+  }, 5000);
+}
+
+// Back from Paynow's payment page (…/?payment=<id>): find out how it went before opening the shop
+async function finishReturnedPayment() {
+  const params = new URLSearchParams(location.search);
+  const fromPaynow = params.has('payment'); // otherwise the page was left for Paynow and reopened later
+  const id = params.get('payment') || localStorage.getItem('scPendingPayment');
+  if (!id || !navigator.onLine) return;
+  localStorage.removeItem('scPendingPayment');
+  if (fromPaynow) history.replaceState(null, '', location.pathname);
+  for (let i = 0; i < 4; i++) {
+    let r;
+    try { r = await billingApi({ action: 'check', id }); } catch (e) { return; }
+    if (r.status === 'paid') return alert(`✅ Payment received. Your shop is on ${STEADY_PLANS[r.plan].name} until ${saFmtDate(r.paidUntil)}.`);
+    if (r.status === 'failed') return fromPaynow && alert('The payment was cancelled or did not go through. Nothing was charged.');
+    if (!fromPaynow) return;
+    await new Promise(done => setTimeout(done, 3000));
+  }
+  alert("Paynow hasn't confirmed the payment yet. If you paid, your plan switches on by itself within a few minutes.");
+}
+
+// ---------- "I'll send EcoCash myself" ----------
+async function billSendClaim(branches) {
+  const reference = document.getElementById('payRef').value.trim();
+  const sender = document.getElementById('billSender').value.trim();
+  if (reference.length < 4) return billSay('Type the reference from the EcoCash SMS.', 'bad');
+  const user = firebase.auth().currentUser;
+  billSetBusy(true);
+  try {
+    await db.collection('paymentClaims').add({
+      tenantId: user.uid,
+      businessName: (currentTenant && currentTenant.businessName) || '',
+      email: user.email,
+      plan: billPlan,
+      branches,
+      amount: STEADY_PLANS[billPlan].price * branches,
+      ecocashReference: reference,
+      senderPhone: sender.slice(0, 20),
+      status: 'pending',
+      createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    billSay('✅ Sent. Steady Core will check the EcoCash payment and switch your plan on, usually within a few hours.', 'good');
+    billShowClaim();
+  } catch (e) {
+    billSay('Could not send it: ' + e.message, 'bad');
+  } finally {
+    billSetBusy(false);
+  }
+}
+
+// The latest "I sent EcoCash" for this shop, if it is waiting or was turned down
+async function billShowClaim() {
+  const note = document.getElementById('billClaimNote');
+  note.style.display = 'none';
+  const user = firebase.auth().currentUser;
+  if (!user || !navigator.onLine) return;
+  try {
+    const snap = await db.collection('paymentClaims').where('tenantId', '==', user.uid).get();
+    const claims = snap.docs.map(d => d.data()).sort((a, b) => (saDate(b.createdAt) || 0) - (saDate(a.createdAt) || 0));
+    const c = claims[0];
+    if (!c || c.status === 'confirmed') return;
+    note.textContent = c.status === 'pending'
+      ? `⏳ Your EcoCash payment of ${money(c.amount)} (reference ${c.ecocashReference}) is waiting for Steady Core to confirm it.`
+      : `❌ Your EcoCash payment (reference ${c.ecocashReference}) was not confirmed${c.rejectReason ? ': ' + c.rejectReason : ''}. Contact Steady Core if you think this is wrong.`;
+    note.className = 'bill-claim ' + (c.status === 'pending' ? '' : 'bad');
+    note.style.display = '';
+  } catch (e) {
+    console.warn('Could not load EcoCash payments:', e.message);
+  }
 }
 
 function updateNetworkStatus() {
@@ -926,6 +1371,7 @@ function applyUserRoles(user) {
     if(user.role === "Admin") document.getElementById('nav-settings').style.display = 'block';
     else document.getElementById('nav-settings').style.display = 'none';
   }
+  applyPlanToUI(); // and hide what the shop's plan doesn't include
   branchChanged(); 
 }
 
@@ -1030,6 +1476,16 @@ async function uiAddBranch() {
   const bName = document.getElementById('newBranchName').value.trim();
   if(!bName) return alert("Enter a branch name");
   if(allBranches.includes(bName)) return alert("Branch already exists!");
+
+  // A paid plan covers a number of branches; the trial has no limit
+  const plan = activePlanId();
+  const covered = Math.max(1, Number(currentTenant && currentTenant.branchesPaid) || 1);
+  if (plan && allBranches.filter(b => b !== 'HQ').length >= covered) {
+    if (confirm(`Your ${STEADY_PLANS[plan].name} plan covers ${covered} branch${covered > 1 ? 'es' : ''}. Each extra branch is $${STEADY_PLANS[plan].price} for 30 days.\n\nOpen Plan & Billing to add a branch?`)) {
+      openBilling({ plan, branches: covered + 1 });
+    }
+    return;
+  }
 
   const currentUser = firebase.auth().currentUser;
   
@@ -4727,8 +5183,8 @@ async function registerBusiness() {
     if (!email || !password || !bName) return alert("All fields are required.");
 
     try {
-        // The account check (checkShopAccess) records the business in `tenants` as waiting
-        // for approval, using these details, and then shows the "waiting for activation" screen
+        // The account check (checkShopAccess) records the business in `tenants` on the free
+        // trial, using these details, and then the shop opens
         pendingRegistration = { businessName: bName, whatsapp: phone };
         const userCredential = await firebase.auth().createUserWithEmailAndPassword(email, password);
         await checkShopAccess(userCredential.user);
@@ -4745,13 +5201,19 @@ async function registerBusiness() {
 // that email it opens straight away; on an Admin staff PIN it asks for that email's password
 // first, and cashiers never see it. The Firestore rules enforce the same email list.
 // It manages the `tenants` collection: one record per client shop, named by the shop's
-// login uid, with status pending / active / suspended, plan, paid-until date and notes.
+// login uid, with status pending / active / suspended, plan (trial / starter / business / pro),
+// branches paid for, paid-until date and notes. It also confirms "I sent EcoCash myself"
+// payments (`paymentClaims`) and shows Paynow payments that need a look (`payments`).
 
 let saTenants = [];
 let saFilter = 'all';
 let saEditingId = null;
 let saStopListener = null;
 let saUnlocked = false; // the password was entered during this PIN session
+let saClaims = [];
+let saReview = [];
+let saStopClaims = null;
+let saStopReview = null;
 
 // This device is signed in with a super admin email
 function canSeeSuperAdmin() {
@@ -4770,6 +5232,8 @@ function refreshSuperAdminNav() {
   if (!nav) return;
   saUnlocked = false;
   if (saStopListener) { saStopListener(); saStopListener = null; }
+  if (saStopClaims) { saStopClaims(); saStopClaims = null; }
+  if (saStopReview) { saStopReview(); saStopReview = null; }
   document.getElementById('view-superadmin').style.display = 'none';
   nav.classList.remove('active');
   nav.style.display = canOpenSuperAdmin() ? 'block' : 'none';
@@ -4796,6 +5260,17 @@ function openSuperAdmin() {
     saStopListener = null;
     document.getElementById('saRows').innerHTML = `<tr><td colspan="7" class="sa-empty">Could not load clients: ${escapeHtml(err.message)}<br>If you just confirmed your email, sign out and in again.</td></tr>`;
   });
+
+  // EcoCash payments shops say they sent, waiting for a check against Steady Core's EcoCash messages
+  saStopClaims = db.collection('paymentClaims').where('status', '==', 'pending').onSnapshot(snap => {
+    saClaims = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    saRenderClaims();
+  }, err => console.warn('Could not load EcoCash payments:', err.message));
+  // Paynow payments whose amount didn't match: rare, sorted out by hand
+  saStopReview = db.collection('payments').where('status', '==', 'review').onSnapshot(snap => {
+    saReview = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
+    saRenderClaims();
+  }, err => console.warn('Could not load Paynow payments:', err.message));
 }
 
 // On a staff PIN: check the super admin email's password with Firebase before opening
@@ -4853,9 +5328,10 @@ function saTimestamp(value) {
   return firebase.firestore.Timestamp.fromDate(new Date(y, m - 1, d, 23, 59, 59));
 }
 
+// The paid-until date has passed: in the 3-day grace period, or locked
 function saIsOverdue(t) {
-  const paid = saDate(t.paidUntil);
-  return t.status === 'active' && !!paid && paid.getTime() < Date.now();
+  const kind = billingState(t).kind;
+  return t.status === 'active' && (kind === 'grace' || kind === 'expired');
 }
 
 function saMe() {
@@ -4875,21 +5351,32 @@ function saSetFilter(value) {
 const SA_STATUS_ORDER = { pending: 0, active: 1, suspended: 2 };
 const SA_STATUS_LABEL = { pending: 'Waiting', active: 'Active', suspended: 'Suspended' };
 
+function saMatchesFilter(t) {
+  if (saFilter === 'all') return true;
+  if (saFilter === 'overdue') return saIsOverdue(t);
+  if (saFilter === 'trial') return t.status === 'active' && billingState(t).kind === 'trial';
+  if (saFilter === 'paying') return t.status === 'active' && billingState(t).kind === 'paid';
+  return t.status === saFilter;
+}
+
 function saRender() {
-  const counts = { pending: 0, active: 0, suspended: 0, overdue: 0 };
+  const counts = { pending: 0, suspended: 0, overdue: 0, trial: 0, paying: 0 };
   saTenants.forEach(t => {
     if (counts[t.status] !== undefined) counts[t.status]++;
     if (saIsOverdue(t)) counts.overdue++;
+    if (t.status === 'active' && billingState(t).kind === 'trial') counts.trial++;
+    if (t.status === 'active' && billingState(t).kind === 'paid') counts.paying++;
   });
-  document.getElementById('saStatPending').textContent = counts.pending;
-  document.getElementById('saStatActive').textContent = counts.active;
+  document.getElementById('saStatTrial').textContent = counts.trial;
+  document.getElementById('saStatPaying').textContent = counts.paying;
   document.getElementById('saStatSuspended').textContent = counts.suspended;
   document.getElementById('saStatOverdue').textContent = counts.overdue;
-  document.getElementById('nav-superadmin').textContent = counts.pending ? `🛡️ Super Admin (${counts.pending})` : '🛡️ Super Admin';
+  saRenderNav();
+  saRenderMigrate();
 
   const search = document.getElementById('saSearch').value.trim().toLowerCase();
   const rows = saTenants
-    .filter(t => saFilter === 'all' || (saFilter === 'overdue' ? saIsOverdue(t) : t.status === saFilter))
+    .filter(saMatchesFilter)
     .filter(t => !search || [t.businessName, t.email, t.whatsapp, t.plan, t.notes]
       .some(v => String(v || '').toLowerCase().includes(search)))
     .sort((a, b) => ((SA_STATUS_ORDER[a.status] ?? 9) - (SA_STATUS_ORDER[b.status] ?? 9))
@@ -4921,11 +5408,14 @@ function saRender() {
     actions += `<button class="sa-btn" onclick="saOpenEdit('${id}')">Edit</button>`;
 
     const late = saIsOverdue(t);
+    const state = billingState(t);
+    const when = t.billingExempt ? '—' : saFmtDate(t.paidUntil);
+    const lateNote = !late ? '' : state.kind === 'grace' ? `In grace: locks in ${state.daysLeft} day${state.daysLeft === 1 ? '' : 's'}` : 'Locked: not paid';
     return `<tr>
       <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
       <td><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
-      <td>${escapeHtml(t.plan || '—')}</td>
-      <td class="${late ? 'sa-late' : ''}">${saFmtDate(t.paidUntil)}${late ? '<div class="sa-meta sa-late">Overdue</div>' : ''}</td>
+      <td>${escapeHtml(planLabel(t))}</td>
+      <td class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}</td>
       <td>${saFmtDate(t.createdAt)}</td>
       <td>${saFmtAgo(t.lastSeenAt)}</td>
       <td class="sa-actions">${actions}</td>
@@ -4969,7 +5459,9 @@ function saOpenEdit(id) {
   document.getElementById('saEditName').value = t.businessName || '';
   document.getElementById('saEditWhatsapp').value = t.whatsapp || '';
   document.getElementById('saEditStatus').value = t.status || 'pending';
-  document.getElementById('saEditPlan').value = t.plan || '';
+  document.getElementById('saEditPlan').value = billingStarted(t) && !t.billingExempt ? t.plan : '';
+  document.getElementById('saEditBranches').value = Math.max(1, Number(t.branchesPaid) || 1);
+  document.getElementById('saEditExempt').checked = t.billingExempt === true;
   document.getElementById('saEditPaidUntil').value = saDateInput(t.paidUntil);
   document.getElementById('saEditReason').value = t.suspendedReason || '';
   document.getElementById('saEditNotes').value = t.notes || '';
@@ -4988,10 +5480,18 @@ async function saSaveEdit(event) {
     businessName: document.getElementById('saEditName').value.trim(),
     whatsapp: document.getElementById('saEditWhatsapp').value.trim(),
     status: status,
-    plan: document.getElementById('saEditPlan').value.trim(),
     paidUntil: saTimestamp(document.getElementById('saEditPaidUntil').value),
+    billingExempt: document.getElementById('saEditExempt').checked,
     notes: document.getElementById('saEditNotes').value.trim()
   }, saStamp());
+  const plan = document.getElementById('saEditPlan').value;
+  if (plan) {
+    update.plan = plan;
+    update.branchesPaid = Math.max(1, Math.floor(Number(document.getElementById('saEditBranches').value)) || 1);
+  }
+  if (!update.billingExempt && billingStarted(Object.assign({}, t, update)) && !update.paidUntil) {
+    return alert("Set the paid-until date (or the trial's end date). Without one the shop is locked.");
+  }
   if (status === 'suspended') {
     update.suspendedReason = document.getElementById('saEditReason').value.trim();
     if (t.status !== 'suspended') { update.suspendedAt = firebase.firestore.FieldValue.serverTimestamp(); update.suspendedBy = saMe(); }
@@ -5017,6 +5517,7 @@ async function saSaveEdit(event) {
 
 function saOpenAdd() {
   document.getElementById('saAddForm').reset();
+  saAddPlanChanged();
   document.getElementById('saAddMsg').textContent = '';
   document.getElementById('saAddPassword').value = 'SC-' + Math.random().toString(36).slice(2, 8).toUpperCase();
   document.getElementById('saAddDialog').showModal();
@@ -5048,6 +5549,9 @@ async function saSaveAdd(event) {
   }
   helper.delete().catch(() => {});
 
+  const plan = document.getElementById('saAddPlan').value;
+  const paidUntil = saTimestamp(document.getElementById('saAddPaidUntil').value)
+    || firebase.firestore.Timestamp.fromDate(new Date(Date.now() + (plan === 'trial' ? TRIAL_DAYS : PERIOD_DAYS) * DAY_MS));
   try {
     await db.collection('tenants').doc(uid).set({
       businessName: name,
@@ -5055,8 +5559,9 @@ async function saSaveAdd(event) {
       whatsapp: document.getElementById('saAddWhatsapp').value.trim(),
       status: 'active',
       legacy: false,
-      plan: document.getElementById('saAddPlan').value.trim(),
-      paidUntil: saTimestamp(document.getElementById('saAddPaidUntil').value),
+      plan,
+      branchesPaid: plan === 'trial' ? 0 : Math.max(1, Math.floor(Number(document.getElementById('saAddBranches').value)) || 1),
+      paidUntil,
       notes: document.getElementById('saAddNotes').value.trim(),
       createdAt: firebase.firestore.FieldValue.serverTimestamp(),
       onboardedBy: saMe(),
@@ -5070,5 +5575,109 @@ async function saSaveAdd(event) {
     msg.textContent = 'The login was created but the shop record could not be saved: ' + e.message;
   } finally {
     btn.disabled = false;
+  }
+}
+
+// The onboarding form: with no date typed in, a trial ends TRIAL_DAYS from today and a paid plan PERIOD_DAYS
+function saAddPlanChanged() {
+  const trial = document.getElementById('saAddPlan').value === 'trial';
+  document.getElementById('saAddBranchesWrap').style.display = trial ? 'none' : '';
+  document.getElementById('saAddPaidHint').textContent = `Leave empty for ${trial ? TRIAL_DAYS : PERIOD_DAYS} days from today.`;
+}
+
+function saRenderNav() {
+  const waiting = saTenants.filter(t => t.status === 'pending').length + saClaims.length + saReview.length;
+  document.getElementById('nav-superadmin').textContent = waiting ? `🛡️ Super Admin (${waiting})` : '🛡️ Super Admin';
+}
+
+// ---------- Moving shops from before billing onto the free trial (done once) ----------
+function saShopsToMove() {
+  return saTenants.filter(t => !billingStarted(t));
+}
+
+function saRenderMigrate() {
+  const box = document.getElementById('saMigrate');
+  const shops = saShopsToMove();
+  box.style.display = shops.length ? '' : 'none';
+  document.getElementById('saMigrateCount').textContent = shops.length;
+}
+
+async function saStartBilling() {
+  const shops = saShopsToMove();
+  if (!shops.length) return;
+  const ours = shops.filter(t => isSuperAdminEmail(t.email));
+  const clients = shops.filter(t => !isSuperAdminEmail(t.email));
+  if (!confirm(`Move ${clients.length} client shop${clients.length === 1 ? '' : 's'} onto the new plans?\n\nEach one gets a fresh ${TRIAL_DAYS}-day free trial from now, with every feature. Shops waiting for approval are opened. Suspended shops stay suspended.\n\n${ours.length ? ours.length + " Steady Core shop(s) (super admin emails) are marked 'no charge'.\n\n" : ''}After this, publish the new firestore.rules.`)) return;
+  const until = firebase.firestore.Timestamp.fromDate(new Date(Date.now() + TRIAL_DAYS * DAY_MS));
+  try {
+    for (let i = 0; i < shops.length; i += 400) {
+      const batch = db.batch();
+      shops.slice(i, i + 400).forEach(t => {
+        const ref = db.collection('tenants').doc(t.id);
+        if (isSuperAdminEmail(t.email)) return batch.update(ref, Object.assign({ billingExempt: true }, saStamp()));
+        const update = Object.assign({ plan: 'trial', paidUntil: until, branchesPaid: 0, oldPlan: t.plan || '' }, saStamp());
+        if (t.status === 'pending') Object.assign(update, { status: 'active', approvedAt: firebase.firestore.FieldValue.serverTimestamp(), approvedBy: saMe() });
+        batch.update(ref, update);
+      });
+      await batch.commit();
+    }
+    alert(`Done. ${clients.length} shop${clients.length === 1 ? ' is' : 's are'} on the free trial until ${saFmtDate(until)}.\n\nNow publish the new firestore.rules in the Firebase console.`);
+  } catch (e) {
+    alert("Could not move every shop: " + e.message);
+  }
+}
+
+// ---------- Payments to confirm ----------
+function saRenderClaims() {
+  saRenderNav();
+  const wrap = document.getElementById('saClaimsWrap');
+  const items = saClaims.slice().sort((a, b) => (saDate(a.createdAt) || 0) - (saDate(b.createdAt) || 0));
+  document.getElementById('saStatClaims').textContent = items.length + saReview.length;
+  wrap.style.display = items.length || saReview.length ? '' : 'none';
+  document.getElementById('saClaimRows').innerHTML = items.map(c => {
+    const plan = STEADY_PLANS[c.plan];
+    return `<tr>
+      <td><div class="sa-name">${escapeHtml(c.businessName || c.email)}</div><div class="sa-meta">${escapeHtml(c.email)}</div></td>
+      <td>${escapeHtml(plan ? plan.name : c.plan)} × ${Number(c.branches)}</td>
+      <td><b>${money(c.amount)}</b></td>
+      <td><b>${escapeHtml(c.ecocashReference)}</b><div class="sa-meta">from ${escapeHtml(c.senderPhone || '—')}</div></td>
+      <td>${saFmtAgo(c.createdAt)}</td>
+      <td class="sa-actions"><button class="sa-btn go" onclick="saConfirmClaim('${escapeHtml(c.id)}')">Confirm</button><button class="sa-btn stop" onclick="saRejectClaim('${escapeHtml(c.id)}')">Reject</button></td>
+    </tr>`;
+  }).join('') + saReview.map(p => `<tr>
+      <td><div class="sa-name">${escapeHtml(p.businessName || p.tenantId)}</div><div class="sa-meta">Paynow · needs a look</div></td>
+      <td>${escapeHtml((STEADY_PLANS[p.plan] || {}).name || p.plan)} × ${Number(p.branches)}</td>
+      <td><b>${money(p.amount)}</b><div class="sa-meta sa-late">Paynow says ${money(p.paynowAmount || 0)}</div></td>
+      <td>${escapeHtml(p.paynowReference || p.reference)}</td>
+      <td>${saFmtAgo(p.createdAt)}</td>
+      <td class="sa-actions"><span class="sa-meta">Check it in Paynow, then set the plan with Edit</span></td>
+    </tr>`).join('');
+}
+
+async function saConfirmClaim(id) {
+  const c = saClaims.find(x => x.id === id);
+  const t = c && saTenants.find(x => x.id === c.tenantId);
+  if (!c || !t) return alert("Can't find that shop.");
+  if (!STEADY_PLANS[c.plan]) return alert("Unknown plan.");
+  const until = previewPaidUntil(t, c.plan, c.branches);
+  if (!confirm(`Confirm ${money(c.amount)} from ${t.businessName || t.email}?\n\nOnly confirm once you've seen EcoCash reference ${c.ecocashReference} for ${money(c.amount)} in your EcoCash messages.\n\nThe shop moves to ${STEADY_PLANS[c.plan].name} for ${c.branches} branch${c.branches > 1 ? 'es' : ''}, paid until ${saFmtDate(until)}.`)) return;
+  const paidUntil = firebase.firestore.Timestamp.fromDate(until);
+  const batch = db.batch();
+  const update = Object.assign({ plan: c.plan, branchesPaid: c.branches, paidUntil, lastPaymentAt: firebase.firestore.FieldValue.serverTimestamp(), lastPaymentId: 'ecocash:' + id }, saStamp());
+  if (t.status === 'pending') update.status = 'active';
+  batch.update(db.collection('tenants').doc(t.id), update);
+  batch.update(db.collection('paymentClaims').doc(id), { status: 'confirmed', paidUntil, confirmedAt: firebase.firestore.FieldValue.serverTimestamp(), confirmedBy: saMe() });
+  try { await batch.commit(); } catch (e) { alert("Could not save: " + e.message); }
+}
+
+async function saRejectClaim(id) {
+  const c = saClaims.find(x => x.id === id);
+  if (!c) return;
+  const reason = prompt(`Reject the EcoCash payment ${c.ecocashReference} from ${c.businessName || c.email}?\n\nReason (shown to the shop):`, 'Payment not found in our EcoCash messages');
+  if (reason === null) return;
+  try {
+    await db.collection('paymentClaims').doc(id).update({ status: 'rejected', rejectReason: reason.trim(), rejectedAt: firebase.firestore.FieldValue.serverTimestamp(), rejectedBy: saMe() });
+  } catch (e) {
+    alert("Could not save: " + e.message);
   }
 }

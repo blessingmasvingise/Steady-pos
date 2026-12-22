@@ -8,6 +8,9 @@
 //
 // This file has no Firebase or WhatsApp code of its own: the webhook (netlify/functions/whatsapp.mjs)
 // passes in the database and the functions that send messages, so it can be tested on its own.
+// It is part of the Pro plan (and the free trial): see netlify/billing/plans.mjs.
+
+import { hasProAccess } from '../billing/plans.mjs';
 
 export const LOW_STOCK_LEVEL = 10;        // same as the POS inventory screen
 const MAX_WRONG_CODES = 5;                // per phone, per hour, so codes can't be guessed
@@ -63,8 +66,12 @@ export async function handleMessage(message, deps) {
       : '🔒 This shop is not active on Steady Core POS yet, so there are no reports to show.');
   }
 
-  const shop = { id: link.tenantId, name: tenant.businessName || 'your shop', symbol: await currencySymbol(deps.db, link.tenantId) };
   const choice = message.choice || choiceFromText(text);
+  if (choice !== 'unlink' && !hasProAccess(tenant, deps.now)) {
+    return deps.send.text(from, `🔒 WhatsApp reports are part of the *Pro* plan. *${tenant.businessName || 'This shop'}* is not on Pro right now.\n\nThe shop owner can upgrade in Steady Core POS: *Admin Settings → Plan & Billing*.`);
+  }
+
+  const shop = { id: link.tenantId, name: tenant.businessName || 'your shop', symbol: await currencySymbol(deps.db, link.tenantId) };
 
   switch (choice) {
     case 'sales_today': return deps.send.text(from, await salesTodayReport(shop, deps));
@@ -116,6 +123,9 @@ async function linkPhone(from, code, deps) {
   await codeRef.delete(); // a code works once
   if (!tenant || tenant.status !== 'active') {
     return deps.send.text(from, '🔒 This shop is not active on Steady Core POS, so it can\'t be connected yet.');
+  }
+  if (!hasProAccess(tenant, now)) {
+    return deps.send.text(from, '🔒 WhatsApp reports are part of the *Pro* plan. The shop owner can upgrade in Steady Core POS: *Admin Settings → Plan & Billing*, then create a new code.');
   }
 
   await db.collection('waLinks').doc(from).set({

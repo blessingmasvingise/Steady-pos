@@ -389,11 +389,48 @@
         <p id="accountStatusText" style="color: #cbd5e1; line-height: 1.6; margin-bottom: 12px;"></p>
         <p id="accountStatusDetail" style="color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; overflow-wrap: anywhere;"></p>
         <a id="accountStatusWhatsApp" href="#" target="_blank" rel="noopener" style="display: block; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: #16a34a; color: white; font-weight: bold; text-decoration: none;">💬 Contact Steady Core on WhatsApp</a>
+        <button id="accountStatusPay" onclick="openBilling()" style="display: none; width: 100%; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: var(--sc-cyan); color: white; border: none; font-weight: bold; font-size: 1.05rem; cursor: pointer;">💳 Choose a plan and pay</button>
         <button id="accountStatusVerify" onclick="sendVerificationLink(this)" style="width: 100%; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: var(--sc-cyan); color: white; border: none; font-weight: bold; cursor: pointer;">Send confirmation link</button>
         <button id="accountStatusRetry" onclick="recheckShopAccess()" style="width: 100%; padding: 14px; margin-bottom: 10px; border-radius: 8px; background: transparent; border: 2px solid var(--sc-cyan-bright); color: var(--sc-cyan-bright); font-weight: bold; cursor: pointer;">Check again</button>
         <button onclick="signOutShopAccount()" style="width: 100%; padding: 10px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">Sign out</button>
       </div>
     </div>
+
+    <!-- Plan & Billing (see PLANS & BILLING in app.js). Outside the app's screens so it also opens over the "plan has ended" screen. -->
+    <dialog class="sa-dialog bill-dialog" id="billDialog">
+      <form onsubmit="billPay(event)">
+        <h3>💎 Plan &amp; Billing</h3>
+        <p class="sa-sub" id="billCurrent"></p>
+        <p class="bill-claim" id="billClaimNote" style="display: none;"></p>
+        <div class="bill-plans" id="billPlans"></div>
+        <div class="sa-grid">
+          <div><label for="billBranches">Branches</label><input type="number" id="billBranches" min="1" max="50" step="1" value="1" oninput="billRender()"></div>
+          <div><label>Total for 30 days</label><div class="bill-total" id="billTotal">—</div></div>
+        </div>
+        <p class="sa-sub" id="billUntil"></p>
+        <fieldset class="bill-methods">
+          <legend>Pay with</legend>
+          <label><input type="radio" name="billMethod" value="ecocash" checked onchange="billRender()"> EcoCash</label>
+          <label><input type="radio" name="billMethod" value="onemoney" onchange="billRender()"> OneMoney</label>
+          <label><input type="radio" name="billMethod" value="web" onchange="billRender()"> Card, InnBucks &amp; others</label>
+          <label id="billManualOpt"><input type="radio" name="billMethod" value="manual" onchange="billRender()"> I'll send EcoCash myself</label>
+        </fieldset>
+        <div id="billPhoneWrap"><label for="payPhone">Mobile number to pay from</label><input type="tel" id="payPhone" placeholder="077 123 4567" autocomplete="tel"></div>
+        <div id="billManualWrap">
+          <p class="bill-steps" id="billManualSteps"></p>
+          <div class="sa-grid">
+            <div><label for="payRef">EcoCash reference</label><input type="text" id="payRef" maxlength="40" placeholder="From the EcoCash SMS"></div>
+            <div><label for="billSender">Number you sent from</label><input type="tel" id="billSender" maxlength="20" placeholder="077 123 4567"></div>
+          </div>
+        </div>
+        <p class="sa-sub" id="billWebNote">You'll go to Paynow's secure page to pay, then come straight back here.</p>
+        <p class="bill-msg" id="billMsg" role="status" aria-live="polite"></p>
+        <div class="sa-buttons">
+          <button type="button" class="sa-cancel" onclick="billClose()">Close</button>
+          <button type="submit" class="btn-primary" id="billPayBtn">Pay</button>
+        </div>
+      </form>
+    </dialog>
 
     <nav class="sidebar" style="display: flex; flex-direction: column;">
       <h2 style="display: flex; align-items: center; gap: 8px;">
@@ -432,6 +469,11 @@
     </nav>
 
     <main class="main-content">
+      <!-- Free trial / plan running out (renderPlanBanner in app.js) -->
+      <div id="plan-banner" class="plan-banner" style="display: none;" role="status">
+        <span id="planBannerText"></span>
+        <button type="button" id="planBannerBtn" onclick="openBilling()">Choose a plan</button>
+      </div>
 
       <div id="view-dashboard">
         <div class="header" style="margin-bottom: 20px;">
@@ -1321,9 +1363,10 @@
           <div class="settings-nav">
             <button class="settings-tab active" onclick="openSettingsTab('set-branches', this)">🏢 Manage Branches</button>
             <button class="settings-tab" onclick="openSettingsTab('set-staff', this)">👥 Staff &amp; Roles</button>
-            <button class="settings-tab" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
+            <button class="settings-tab" id="tab-set-credit" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
             <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
-            <button class="settings-tab" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
+            <button class="settings-tab" id="tab-set-whatsapp" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
+            <button class="settings-tab" onclick="openBilling()">💎 Plan &amp; Billing</button>
           </div>
 
           <div class="settings-content-area">
@@ -1544,7 +1587,7 @@
         <div class="sa-head">
           <div>
             <h1>🛡️ Super Admin — Client Shops</h1>
-            <p>Approve new registrations, onboard clients, track payments and suspend shops.</p>
+            <p>New shops start on a 5-day free trial. Onboard clients, confirm EcoCash payments, track plans and suspend shops.</p>
           </div>
           <button class="btn-primary" id="saAddBtn" onclick="saOpenAdd()">+ Onboard a client</button>
         </div>
@@ -1568,19 +1611,39 @@
         </div>
 
         <div id="saBody">
+          <!-- Shown while some shops are from before the plans: moves them onto the free trial (once) -->
+          <div id="saMigrate" class="card" style="display: none; border-left-color: #d97706; margin-bottom: 20px;">
+            <h3 style="color: #92400e;"><span id="saMigrateCount">0</span> shop(s) are not on the new plans yet</h3>
+            <p style="margin: 8px 0 14px; line-height: 1.6;">Give them a fresh 5-day free trial from now. When it ends they choose a plan and pay. Do this <b>before</b> publishing the new firestore.rules, or these shops are locked out.</p>
+            <button class="btn-primary" onclick="saStartBilling()">Start the 5-day trial for them</button>
+          </div>
+
           <div class="sa-stats">
-            <button class="sa-stat warn" onclick="saSetFilter('pending')"><div class="l">Waiting approval</div><div class="v" id="saStatPending">–</div></button>
-            <button class="sa-stat" onclick="saSetFilter('active')"><div class="l">Active shops</div><div class="v" id="saStatActive">–</div></button>
+            <button class="sa-stat warn" onclick="document.getElementById('saClaimsWrap').scrollIntoView({ behavior: 'smooth' })"><div class="l">Payments to confirm</div><div class="v" id="saStatClaims">0</div></button>
+            <button class="sa-stat" onclick="saSetFilter('trial')"><div class="l">On free trial</div><div class="v" id="saStatTrial">–</div></button>
+            <button class="sa-stat" onclick="saSetFilter('paying')"><div class="l">Paying shops</div><div class="v" id="saStatPaying">–</div></button>
             <button class="sa-stat bad" onclick="saSetFilter('overdue')"><div class="l">Payment overdue</div><div class="v" id="saStatOverdue">–</div></button>
             <button class="sa-stat bad" onclick="saSetFilter('suspended')"><div class="l">Suspended</div><div class="v" id="saStatSuspended">–</div></button>
+          </div>
+
+          <!-- EcoCash payments sent by hand, and Paynow payments that need a look -->
+          <div id="saClaimsWrap" style="display: none; margin-bottom: 20px;">
+            <h3 style="color: var(--sc-navy); margin-bottom: 10px;">Payments to confirm</h3>
+            <div class="table-scroll-container" style="max-height: none; border: 1px solid #e2e8f0; border-radius: 12px;">
+              <table>
+                <thead><tr><th>Shop</th><th>Plan</th><th>Amount</th><th>EcoCash reference</th><th>Sent</th><th></th></tr></thead>
+                <tbody id="saClaimRows"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="sa-toolbar">
             <input type="text" id="saSearch" placeholder="Search name, email or phone…" oninput="saRender()" aria-label="Search clients">
             <div id="saChips" style="display: flex; gap: 6px; flex-wrap: wrap;">
               <button class="sa-chip" data-filter="all" aria-pressed="true" onclick="saSetFilter('all')">All</button>
+              <button class="sa-chip" data-filter="trial" aria-pressed="false" onclick="saSetFilter('trial')">Trial</button>
+              <button class="sa-chip" data-filter="paying" aria-pressed="false" onclick="saSetFilter('paying')">Paying</button>
               <button class="sa-chip" data-filter="pending" aria-pressed="false" onclick="saSetFilter('pending')">Waiting</button>
-              <button class="sa-chip" data-filter="active" aria-pressed="false" onclick="saSetFilter('active')">Active</button>
               <button class="sa-chip" data-filter="overdue" aria-pressed="false" onclick="saSetFilter('overdue')">Overdue</button>
               <button class="sa-chip" data-filter="suspended" aria-pressed="false" onclick="saSetFilter('suspended')">Suspended</button>
             </div>
@@ -1612,8 +1675,19 @@
                   <option value="suspended">Suspended</option>
                 </select>
               </div>
-              <div><label for="saEditPlan">Plan</label><input type="text" id="saEditPlan" list="saPlanOptions" placeholder="e.g. Monthly"></div>
-              <div><label for="saEditPaidUntil">Paid until</label><input type="date" id="saEditPaidUntil"></div>
+              <div>
+                <label for="saEditPlan">Plan</label>
+                <select id="saEditPlan">
+                  <option value="">(keep as it is)</option>
+                  <option value="trial">Free trial</option>
+                  <option value="starter">Starter: $10 / branch</option>
+                  <option value="business">Business: $18 / branch</option>
+                  <option value="pro">Pro: $25 / branch</option>
+                </select>
+              </div>
+              <div><label for="saEditBranches">Branches paid for</label><input type="number" id="saEditBranches" min="1" max="50" step="1"></div>
+              <div><label for="saEditPaidUntil">Paid until (trial end on a trial)</label><input type="date" id="saEditPaidUntil"></div>
+              <div><label for="saEditExempt" style="display: flex; gap: 8px; align-items: center; text-transform: none; font-size: 0.9rem; margin-top: 38px;"><input type="checkbox" id="saEditExempt" style="width: auto;"> No charge (never locks)</label></div>
               <div class="sa-full" id="saEditReasonWrap"><label for="saEditReason">Reason for suspension (shown to the shop)</label><input type="text" id="saEditReason"></div>
               <div class="sa-full"><label for="saEditNotes">Internal notes (not shown to the shop)</label><textarea id="saEditNotes" rows="3"></textarea></div>
             </div>
@@ -1634,8 +1708,17 @@
               <div><label for="saAddEmail">Login email</label><input type="email" id="saAddEmail" required></div>
               <div><label for="saAddPassword">Temporary password</label><input type="text" id="saAddPassword" required minlength="6"></div>
               <div><label for="saAddWhatsapp">WhatsApp</label><input type="tel" id="saAddWhatsapp" placeholder="+263 77 123 4567"></div>
-              <div><label for="saAddPlan">Plan</label><input type="text" id="saAddPlan" list="saPlanOptions" placeholder="e.g. Monthly"></div>
-              <div><label for="saAddPaidUntil">Paid until</label><input type="date" id="saAddPaidUntil"></div>
+              <div>
+                <label for="saAddPlan">Plan</label>
+                <select id="saAddPlan" onchange="saAddPlanChanged()">
+                  <option value="trial">Free trial (5 days)</option>
+                  <option value="starter">Starter: $10 / branch</option>
+                  <option value="business">Business: $18 / branch</option>
+                  <option value="pro">Pro: $25 / branch</option>
+                </select>
+              </div>
+              <div id="saAddBranchesWrap"><label for="saAddBranches">Branches paid for</label><input type="number" id="saAddBranches" min="1" max="50" step="1" value="1"></div>
+              <div><label for="saAddPaidUntil">Paid until</label><input type="date" id="saAddPaidUntil"><div class="sa-sub" id="saAddPaidHint"></div></div>
               <div class="sa-full"><label for="saAddNotes">Internal notes</label><textarea id="saAddNotes" rows="2"></textarea></div>
             </div>
             <p class="sa-msg" id="saAddMsg" role="status"></p>
@@ -1645,13 +1728,6 @@
             </div>
           </form>
         </dialog>
-
-        <datalist id="saPlanOptions">
-          <option value="Trial"></option>
-          <option value="Monthly"></option>
-          <option value="Quarterly"></option>
-          <option value="Annual"></option>
-        </datalist>
       </div>
 
     </main>
@@ -1735,6 +1811,8 @@
 
     <script>
       function switchView(viewName) {
+        // Screens the shop's plan doesn't include offer an upgrade instead (planBlocksView in app.js)
+        if (typeof planBlocksView === 'function' && planBlocksView(viewName)) return;
         document.getElementById('view-dashboard').style.display = 'none';
         document.getElementById('view-inventory').style.display = 'none';
         document.getElementById('view-pos').style.display = 'none';

@@ -35,12 +35,18 @@ service cloud.firestore {
 
     // ---------- Shops ----------
 
-    // Steady Core has approved this shop and it is not suspended.
+    // The shop is active (not suspended) and its trial or paid plan has not run out: it may
+    // keep working for 3 days after its paid-until date (GRACE_DAYS in app.js and
+    // netlify/billing/plans.mjs). Steady Core's own shops are marked billingExempt.
     // A shop with no record is refused: every shop opened the new app (which creates the
     // record) before the switch-over ended in December 2026.
     function shopActive() {
-      let tenant = /databases/$(database)/documents/tenants/$(request.auth.uid);
-      return exists(tenant) && get(tenant).data.status == 'active';
+      let path = /databases/$(database)/documents/tenants/$(request.auth.uid);
+      let tenant = get(path).data;
+      return exists(path) && tenant.status == 'active'
+          && (tenant.get('billingExempt', false) == true
+              || (tenant.get('paidUntil', null) is timestamp
+                  && tenant.paidUntil + duration.value(3, 'd') > request.time));
     }
 
     // The record being read, updated or deleted already belongs to this shop
@@ -65,20 +71,62 @@ service cloud.firestore {
       allow get: if signedIn() && (request.auth.uid == tenantId || isSuperAdmin());
       allow list: if isSuperAdmin();
 
-      // A shop registers itself as waiting for approval; only Steady Core can make it active
+      // A new shop registers itself on the free trial. Its trial end is filled in straight after
+      // (below), from the server's own clock, so a wrong clock on the till can't stretch it.
       allow create: if isSuperAdmin()
                     || (signedIn() && request.auth.uid == tenantId
+                        && request.resource.data.keys().hasOnly(['businessName', 'email', 'whatsapp', 'status', 'legacy',
+                                                                 'plan', 'paidUntil', 'branchesPaid', 'notes', 'createdAt'])
                         && request.resource.data.email == request.auth.token.email
-                        && request.resource.data.status == 'pending');
+                        && request.resource.data.status == 'active'
+                        && request.resource.data.plan == 'trial'
+                        && request.resource.data.paidUntil == null
+                        && request.resource.data.createdAt == request.time);
 
-      // Only Steady Core changes a shop's status, plan and payment details.
-      // The shop itself may only note when it last opened the app.
+      // Only Steady Core (here) and the payment function (on the server, which these rules
+      // don't apply to) change a shop's status, plan and payment details.
+      // The shop itself may only note when it last opened the app, and set its trial end once:
+      // exactly 5 days (TRIAL_DAYS) after it registered.
       allow update: if isSuperAdmin()
                     || (signedIn() && request.auth.uid == tenantId
-                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']));
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']))
+                    || (signedIn() && request.auth.uid == tenantId
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['paidUntil'])
+                        && resource.data.plan == 'trial'
+                        && resource.data.paidUntil == null
+                        && request.resource.data.paidUntil == resource.data.createdAt + duration.value(5, 'd'));
 
       // Shops are suspended, never deleted, so their history is kept
       allow delete: if false;
+    }
+
+    // ---------- Plan payments ----------
+    // Paynow payments: written only by the payment function (netlify/functions/billing.mjs).
+    // A shop can look at its own, even after its plan has run out.
+    match /payments/{paymentId} {
+      allow get, list: if isSuperAdmin() || (signedIn() && resource.data.tenantId == request.auth.uid);
+    }
+
+    // "I sent EcoCash myself": the shop says what it sent, and Steady Core checks its EcoCash
+    // messages and confirms or rejects it in Super Admin. Works after the plan has run out.
+    match /paymentClaims/{claimId} {
+      allow get, list: if isSuperAdmin() || (signedIn() && resource.data.tenantId == request.auth.uid);
+      allow create: if signedIn()
+                    && request.resource.data.keys().hasOnly(['tenantId', 'businessName', 'email', 'plan', 'branches', 'amount',
+                                                             'ecocashReference', 'senderPhone', 'status', 'createdAt'])
+                    && request.resource.data.tenantId == request.auth.uid
+                    && request.resource.data.email == request.auth.token.email
+                    && request.resource.data.plan in ['starter', 'business', 'pro']
+                    && request.resource.data.branches is int
+                    && request.resource.data.branches >= 1 && request.resource.data.branches <= 50
+                    && request.resource.data.amount is number
+                    && request.resource.data.ecocashReference is string
+                    && request.resource.data.ecocashReference.size() >= 4 && request.resource.data.ecocashReference.size() <= 40
+                    && request.resource.data.senderPhone is string && request.resource.data.senderPhone.size() <= 20
+                    && request.resource.data.businessName is string && request.resource.data.businessName.size() <= 120
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.createdAt == request.time;
+      allow update: if isSuperAdmin();
     }
 
     // ---------- WhatsApp reports assistant ----------
