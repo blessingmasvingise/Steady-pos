@@ -303,7 +303,7 @@
             <!-- ==========================================
             1. REGISTRATION VIEW
                  ========================================== -->
-            <div id="email-register-view" style="display: block; text-align: center; background: #1e293b; padding: 40px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+            <div id="email-register-view" style="display: none; text-align: center; background: #1e293b; padding: 40px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
               <h2 style="color: white; font-size: 1.8rem; margin-bottom: 5px;">Steady Core POS</h2>
               <p style="color: #94a3b8; font-size: 0.85rem; letter-spacing: 1px; margin-bottom: 30px; text-transform: uppercase;">SAAS Self-Provisioning</p>
 
@@ -331,7 +331,7 @@
             <!-- ==========================================
             2. ADMIN LOGIN VIEW
                  ========================================== -->
-            <div id="email-auth-view" style="display: none; text-align: center;">
+            <div id="email-auth-view" style="display: block; text-align: center;">
               <div style="text-align: left; margin-bottom: 5px; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">ADMIN EMAIL</div>
               <input type="email" id="loginEmail" placeholder="admin@steadycore.co.zw" class="dark-glass-input" style="margin-bottom: 15px;">
 
@@ -348,7 +348,7 @@
               <div style="margin: 15px 0; color: #cbd5e1; font-size: 0.85rem; font-weight: bold;">-- OR --</div>
 
               <button onclick="toggleLoginView('pin')" style="width: 100%; padding: 14px; font-size: 1rem; border-radius: 8px; background: transparent; border: 2px solid var(--sc-cyan-bright); color: var(--sc-cyan-bright); text-transform: uppercase; font-weight: bold; cursor: pointer; transition: all 0.3s;">
-                Use PIN (Offline Mode)
+                Cashier / Staff Login (PIN)
               </button>
 
               <button onclick="toggleLoginView('register')" style="width: 100%; padding: 14px; margin-top: 5px; background: transparent; border: none; color: #94a3b8; text-decoration: underline; cursor: pointer;">
