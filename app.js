@@ -1375,8 +1375,17 @@ function isTillDevice() {
 
 // Called on every sign-in: notes whether this is a till, and if so keeps it on the PIN screen
 async function noteTillSession(user) {
-  let claims = {};
+  let claims = null;
   try { claims = (await user.getIdTokenResult()).claims; } catch (e) { console.warn('Could not read the sign-in:', e.message); }
+  // Offline with an expired sign-in the claims can't be read: a till stays a till until they can
+  if (!claims) {
+    currentDeviceId = localStorage.getItem('scDeviceId') || null;
+    if (currentDeviceId) {
+      localStorage.setItem('posPinLocked', 'yes');
+      window.addEventListener('online', () => noteTillSession(user), { once: true });
+    }
+    return;
+  }
   currentDeviceId = claims.deviceId || null;
   if (!currentDeviceId) { localStorage.removeItem('scDeviceId'); return; }
   localStorage.setItem('scDeviceId', currentDeviceId);

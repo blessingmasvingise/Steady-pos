@@ -149,7 +149,8 @@ service cloud.firestore {
                     && request.resource.data.keys().hasOnly(['tenantId', 'name', 'expiresAt', 'createdAt', 'createdBy'])
                     && request.resource.data.name is string && request.resource.data.name.size() <= 40
                     && request.resource.data.expiresAt is timestamp
-                    && request.resource.data.expiresAt <= request.time + duration.value(20, 'm');
+                    // The code lasts 15 minutes from createdAt, the server's own time (device-link.mjs)
+                    && request.resource.data.createdAt == request.time;
       allow delete: if ownsExisting() && !isTill();
     }
 

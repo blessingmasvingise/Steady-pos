@@ -22,6 +22,7 @@ export const config = { path: '/api/device-link' };
 // The same letters the POS makes codes from: no 0/O, 1/I/L, so they can't be misread
 export const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 8;
+const CODE_LIFETIME_MS = 15 * 60 * 1000;
 const MAX_WRONG_CODES = 8;              // per internet address, per hour, so codes can't be guessed
 const WRONG_CODE_WINDOW_MS = 60 * 60 * 1000;
 
@@ -62,7 +63,11 @@ export default async (req, context = {}, deps = {}) => {
     linked = await db.runTransaction(async tx => {
       const snap = await tx.get(codeRef);
       const data = snap.exists ? snap.data() : null;
-      const expires = data && data.expiresAt && data.expiresAt.toDate ? data.expiresAt.toDate() : null;
+      // 15 minutes from when the server saved the code, so a wrong clock on the owner's device can't
+      // make a code that is dead on arrival (older codes, without createdAt, use their own expiresAt)
+      const created = data && data.createdAt && data.createdAt.toDate ? data.createdAt.toDate() : null;
+      const expires = created ? new Date(created.getTime() + CODE_LIFETIME_MS)
+        : data && data.expiresAt && data.expiresAt.toDate ? data.expiresAt.toDate() : null;
       if (!data || !data.tenantId || !expires || expires.getTime() <= now.getTime()) {
         if (data) tx.delete(codeRef);
         return null;
