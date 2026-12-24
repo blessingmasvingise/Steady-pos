@@ -844,8 +844,11 @@ async function initializeSystemData(tenantId) {
     const rulesSnap = await db.collection('settings').doc('creditRules_' + tenantId).get();
     if (rulesSnap.exists) {
         globalCreditRules = rulesSnap.data().packages || [];
+        const limit = rulesSnap.data().cashierCreditLimit;
+        cashierCreditLimit = typeof limit === 'number' ? limit : null;
     } else {
         globalCreditRules = [];
+        cashierCreditLimit = null;
     }
     updateCreditDropdown();
     listenForCurrency(tenantId);
@@ -1535,36 +1538,25 @@ async function removeTill(id) {
 
 function applyUserRoles(user) {
   const branchSelect = document.getElementById('activeBranch');
-
-  if(user.role === "Cashier") {
-    branchSelect.innerHTML = `<option value="${user.branch}">${user.branch}</option>`;
+  // A cashier sells, takes layby and credit payments, and opens and closes their shift. Stock,
+  // sales history, the cash the till should hold and the shop's totals are for managers and admins.
+  const cashier = user.role === "Cashier";
+  if (cashier) {
+    branchSelect.innerHTML = `<option value="${escapeHtml(user.branch)}">${escapeHtml(user.branch)}</option>`;
     branchSelect.disabled = true;
-    
-    document.getElementById('nav-dashboard').style.display = 'none'; 
-    document.getElementById('nav-insights').style.display = 'none';
-    document.getElementById('nav-finance').style.display = 'none';
-    document.getElementById('nav-settings').style.display = 'none';
-    
-    document.getElementById('nav-transfers').style.display = 'block'; 
-    document.getElementById('nav-debtors').style.display = 'block'; 
-    document.getElementById('nav-laybys').style.display = 'block';
-    document.getElementById('nav-creditors').style.display = 'none'; // supplier bills: managers and admins only
   } else {
     updateBranchDropdowns();
     branchSelect.disabled = false;
     branchSelect.value = user.branch || "HQ";
-
-    document.getElementById('nav-dashboard').style.display = 'block';
-    document.getElementById('nav-insights').style.display = 'block';
-    document.getElementById('nav-finance').style.display = 'block';
-    document.getElementById('nav-transfers').style.display = 'block';
-    document.getElementById('nav-debtors').style.display = 'block';
-    document.getElementById('nav-laybys').style.display = 'block';
-    document.getElementById('nav-creditors').style.display = 'block';
-    
-    if(user.role === "Admin") document.getElementById('nav-settings').style.display = 'block';
-    else document.getElementById('nav-settings').style.display = 'none';
   }
+  ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'transfers', 'creditors', 'settings'].forEach(view => {
+    document.getElementById('nav-' + view).style.display = cashier ? 'none' : 'block';
+  });
+  ['pos', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
+  if (user.role !== "Admin") document.getElementById('nav-settings').style.display = 'none';
+  ['laybyTotals', 'creditTotals'].forEach(id => { document.getElementById(id).style.display = cashier ? 'none' : ''; });
+  document.getElementById('posShiftReportsBtn').style.display = cashier ? 'none' : '';
+  shiftStatus = null; // whose shift is open is checked again for this person
   applyPlanToUI(); // and hide what the shop's plan doesn't include
   branchChanged(); 
 }
@@ -1600,8 +1592,11 @@ function branchChanged() {
   // A cart can't move between branches: each branch has its own stock
   if (currentCart.length > 0 && document.getElementById('activeBranch').value !== cartBranch) finishCheckoutUI();
 
-  checkMasterView(); 
-  
+  checkMasterView();
+  showShiftStatus(); // each branch has its own till and shift
+  if (document.getElementById('view-pos').style.display === 'block') refreshShiftStatus(false);
+  else if (document.getElementById('view-shifts').style.display === 'block') loadShiftReports();
+
   if (document.getElementById('view-dashboard') && document.getElementById('view-dashboard').style.display === 'block') loadDashboardUI(); 
   else if (document.getElementById('view-pos') && document.getElementById('view-pos').style.display === 'block') loadProducts(); 
   else if (document.getElementById('view-history') && document.getElementById('view-history').style.display === 'block') fetchHistory(); 
@@ -1619,6 +1614,7 @@ function branchChanged() {
 // ==========================================
 function loadSettingsUI() {
   fillCurrencyForm();
+  showCashierCreditLimit();
   const bList = document.getElementById('settingsBranchList');
   if (bList) {
       bList.innerHTML = '';
@@ -1780,7 +1776,7 @@ async function uiAddCreditRule() {
     globalCreditRules.push(newRule);
 
     try {
-        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() });
+        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() }, { merge: true });
         if(document.getElementById('newRuleName')) document.getElementById('newRuleName').value = "";
         if(document.getElementById('newRuleInterest')) document.getElementById('newRuleInterest').value = "";
         if(document.getElementById('newRuleTerm')) document.getElementById('newRuleTerm').value = "";
@@ -1799,7 +1795,7 @@ async function uiDeleteCreditRule(index) {
     
     globalCreditRules.splice(index, 1);
     try {
-        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() });
+        await db.collection('settings').doc('creditRules_' + currentTenantId()).set({ packages: globalCreditRules, tenantId: currentTenantId() }, { merge: true });
         loadSettingsUI();
         updateCreditDropdown();
     } catch (e) {
@@ -1849,6 +1845,41 @@ function lineTotal(item) {
 
 function canManageStock() {
   return currentUserRole !== "Cashier";
+}
+
+// The only screens a cashier can open; switchView sends them to the till from anywhere else
+const CASHIER_VIEWS = ['pos', 'laybys', 'debtors'];
+function cashierMayOpen(view) {
+  return currentUserRole !== "Cashier" || CASHIER_VIEWS.includes(view);
+}
+
+// ---------- Cashier credit limit (Admin Settings → Credit Packages) ----------
+// The most a cashier may let one customer owe on a single credit sale. null = no limit.
+let cashierCreditLimit = null;
+
+function showCashierCreditLimit() {
+  const input = document.getElementById('cashierCreditLimit');
+  const note = document.getElementById('cashierCreditLimitNow');
+  if (!input || !note) return;
+  input.value = cashierCreditLimit === null ? '' : cashierCreditLimit;
+  note.textContent = cashierCreditLimit === null ? 'Now: no limit.'
+    : cashierCreditLimit === 0 ? 'Now: cashiers cannot make credit sales.'
+    : `Now: cashiers can give up to ${moneyText(cashierCreditLimit)} on credit per sale.`;
+}
+
+async function saveCashierCreditLimit() {
+  if (currentUserRole !== "Admin") return alert("Only an Admin can change the cashier credit limit.");
+  const text = document.getElementById('cashierCreditLimit').value.trim();
+  const limit = text === '' ? null : Number(text);
+  if (limit !== null && !(limit >= 0)) return alert("Enter an amount of 0 or more, or leave it blank for no limit.");
+  try {
+    await db.collection('settings').doc('creditRules_' + currentTenantId())
+      .set({ cashierCreditLimit: limit === null ? null : roundMoney(limit), tenantId: currentTenantId() }, { merge: true });
+    cashierCreditLimit = limit === null ? null : roundMoney(limit);
+    showCashierCreditLimit();
+  } catch (e) {
+    alert("Could not save the limit: " + e.message);
+  }
 }
 
 // Adds a line to the product's stock history, as part of the same save
@@ -3023,7 +3054,16 @@ async function submitCheckout() {
     if (deposit < 0) return alert("The deposit can't be less than zero.");
     if (deposit > totalAmount + 0.005) return alert(`The deposit is more than the total of ${globalBaseSymbol}${totalAmount.toFixed(2)}.`);
     if (selectedTender === 'Layby' && deposit >= totalAmount - 0.005) return alert("That pays for everything: choose a normal payment type instead of Layby.");
+    // The shop owner sets how much a cashier may give on credit (Admin Settings → Credit Packages)
+    if (selectedTender === 'Credit Sale' && currentUserRole === "Cashier" && cashierCreditLimit !== null
+        && totalAmount - deposit > cashierCreditLimit + 0.005) {
+      return alert(cashierCreditLimit === 0
+        ? "Cashiers can't make credit sales in this shop. Ask a manager to make this sale."
+        : `A cashier can give at most ${moneyText(cashierCreditLimit)} on credit, and this customer would owe ${moneyText(totalAmount - deposit)}.\n\nTake a bigger deposit, or ask a manager to make this sale.`);
+    }
   }
+  // A cashier must open their shift, declaring the cash in the till, before selling
+  if (currentUserRole === "Cashier" && !(await ensureShiftOpen(activeBranch))) return;
 
   const rate = tenderRate(selectedTender);
   if (!isCredit && receivedVal && parseFloat(receivedVal) < roundMoney(totalAmount * rate)) {
@@ -4251,7 +4291,12 @@ const CASH_USD = 'Cash (USD)'; // the base currency, whatever symbol the shop us
 const CASH_ZIG = 'Cash (ZiG)';
 const MONEY_IN = ['Income', 'Till Deposit', 'Cash Transfer In'];
 const MONEY_OUT = ['Expense', 'Inventory Purchase', 'Owner Withdrawal', 'Cash Transfer Out', 'Cash Banked'];
-const ENTRY_LABELS = { 'Income': 'Money in', 'Inventory Purchase': 'Stock purchase', 'Till Deposit': 'Opening float', 'Owner Withdrawal': 'Owner withdrawal', 'Cash Transfer In': 'Cash from branch', 'Cash Transfer Out': 'Cash to branch', 'Cash Banked': 'Cash banked', 'Shift Close': 'Shift closed' };
+const ENTRY_LABELS = { 'Income': 'Money in', 'Inventory Purchase': 'Stock purchase', 'Till Deposit': 'Opening float', 'Owner Withdrawal': 'Owner withdrawal', 'Cash Transfer In': 'Cash from branch', 'Cash Transfer Out': 'Cash to branch', 'Cash Banked': 'Cash banked', 'Shift Close': 'Shift closed', 'Shift Open': 'Shift opened' };
+
+// Shift openings and closings only record a count: no money moves
+function isShiftRecord(entry) {
+  return entry.type === 'Shift Close' || entry.type === 'Shift Open';
+}
 
 function moneyText(amount, symbol) {
   const value = Math.abs(amount) < 0.005 ? 0 : Number(amount);
@@ -4308,18 +4353,30 @@ function tillDoc(branch) {
   return db.collection('settings').doc(`till_${currentTenantId()}_${encodeURIComponent(branch)}`);
 }
 
+// The shift open in this branch now, or null. Close Shift replaces the whole record, so an
+// opening is only there while its shift is still open.
+function openShiftOf(last) {
+  return last && last.openedAt && (!last.closedAt || last.openedAt.toMillis() > last.closedAt.toMillis())
+    ? { at: last.openedAt.toDate(), by: last.openedBy, usd: Number(last.openUSD) || 0, zig: Number(last.openZiG) || 0 }
+    : null;
+}
+
 async function loadTill(branch) {
   const doc = await tillDoc(branch).get();
   const last = doc.exists ? doc.data({ serverTimestamps: 'estimate' }) : null;
+  const open = openShiftOf(last);
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
-  const entries = await fetchFinance(branch, [['>', last ? last.closedAt : startOfToday]]);
+  // From the cash the cashier declared when they opened the shift, or else from the last close
+  const since = open ? firebase.firestore.Timestamp.fromDate(open.at) : last && last.closedAt ? last.closedAt : startOfToday;
+  const entries = await fetchFinance(branch, [['>', since]]);
 
   const till = {
-    since: last ? last.closedAt.toDate() : startOfToday,
-    closedBy: last ? last.closedBy : null,
-    usd: { opening: last ? last.leftUSD : 0, in: 0, out: 0 },
-    zig: { opening: last ? last.leftZiG : 0, in: 0, out: 0 },
+    since: open ? open.at : last && last.closedAt ? last.closedAt.toDate() : startOfToday,
+    closedBy: last && last.closedAt ? last.closedBy : null,
+    open: open,
+    usd: { opening: open ? open.usd : last ? Number(last.leftUSD) || 0 : 0, in: 0, out: 0 },
+    zig: { opening: open ? open.zig : last ? Number(last.leftZiG) || 0 : 0, in: 0, out: 0 },
     other: {} // Swipe, EcoCash and so on: not in the drawer
   };
   entries.filter(entry => !entry.voided).forEach(entry => {
@@ -4357,7 +4414,9 @@ async function showTill() {
   try {
     const till = await loadTill(branch);
     if (loadId !== tillLoadId) return;
-    set('tillSince', till.closedBy
+    set('tillSince', till.open
+      ? `Since ${till.open.by} opened the shift on ${till.since.toLocaleString()}, declaring ${moneyText(till.open.usd)}`
+      : till.closedBy
       ? `Since ${till.closedBy} closed the shift on ${till.since.toLocaleString()}`
       : "Since midnight. No shift has been closed here yet: if there was cash in the till this morning, log it as an Opening float.");
     set('till-opening', moneyText(till.usd.opening));
@@ -4436,9 +4495,9 @@ function renderFinance() {
   ];
   if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(e.branch) });
   columns.push(
-    { head: 'Paid by', cls: '', cell: e => e.type === 'Shift Close' ? '' : escapeHtml(tenderLabel(entryTender(e))) },
+    { head: 'Paid by', cls: '', cell: e => isShiftRecord(e) ? '' : escapeHtml(tenderLabel(entryTender(e))) },
     { head: 'User', cls: '', cell: e => escapeHtml(e.user) },
-    { head: 'Amount', cls: 'inv-num hist-total', cell: e => e.type === 'Shift Close' ? '' : `<strong class="${signedAmount(e) < 0 ? 'money-out' : ''}">${moneyText(signedAmount(e))}</strong>` },
+    { head: 'Amount', cls: 'inv-num hist-total', cell: e => isShiftRecord(e) ? '' : `<strong class="${signedAmount(e) < 0 ? 'money-out' : ''}">${moneyText(signedAmount(e))}</strong>` },
     { head: 'Actions', cls: 'inv-actions no-print', cell: e =>
       e.type === 'Shift Close' ? `<button type="button" onclick="reprintShift('${escapeHtml(e.id)}')">Print</button>`
       : canVoidEntry(e) ? `<button type="button" class="inv-delete" onclick="openVoidEntry('${escapeHtml(e.id)}')">Void</button>` : '' }
@@ -4648,14 +4707,21 @@ async function saveShift() {
     const problem = usd.error || (zig && zig.error);
     if (problem) return alert(problem);
 
-    if (!shiftRecount && (usd.difference || (zig && zig.difference))) {
+    // A cashier is never told whether the count matches, or they could hand over what the till
+    // should hold and keep the rest. They confirm their count, and the manager sees the result.
+    if (currentUserRole === "Cashier") {
+      let check = `Close the shift with ${moneyText(usd.counted)} counted`;
+      if (zig) check += ` and ${moneyText(zig.counted, 'ZiG ')}`;
+      if (!confirm(`${check}?\n\nCount again first if you are not sure. You can't change it after.`)) return;
+    } else if (!shiftRecount && (usd.difference || (zig && zig.difference))) {
       shiftRecount = true;
       document.getElementById('shiftWarning').textContent = "The count doesn't match what the till should have. Please count again. If you get the same amount, press Close Shift to save it.";
       return;
     }
 
     const when = timeNow();
-    const shift = { since: firebase.firestore.Timestamp.fromDate(till.since), usd: usd, zig: zig, other: till.other };
+    const shift = { since: firebase.firestore.Timestamp.fromDate(till.since), usd: usd, zig: zig, other: till.other,
+      openedBy: till.open ? till.open.by : null };
     const common = { date: when, branch: branch, tenantId: currentTenantId(), user: loggedInUser };
     const batch = db.batch();
     let description = `Counted ${moneyText(usd.counted)}, expected ${moneyText(usd.expected)}: ${differenceText(usd.difference)}`;
@@ -4670,9 +4736,12 @@ async function saveShift() {
     batch.set(tillDoc(branch), { tenantId: currentTenantId(), branch: branch, closedAt: when, closedBy: loggedInUser, leftUSD: usd.left, leftZiG: zig ? zig.left : 0 });
     const confirmed = await commitOrQueue(batch, "Close Shift");
 
-    closedShift = { ...shift, branch: branch, user: loggedInUser, date: new Date() };
+    closedShift = { ...shift, branch: branch, user: loggedInUser, date: new Date(), blind: currentUserRole === "Cashier" };
     showShiftResult(closedShift, confirmed);
+    shiftStatus = { branch: branch, open: null };
+    showShiftStatus();
     if (document.getElementById('view-finance').style.display === 'block') loadFinancialData();
+    if (document.getElementById('view-shifts').style.display === 'block') loadShiftReports();
   } catch (error) {
     alert("The shift was not closed: " + error.message);
   } finally {
@@ -4682,7 +4751,19 @@ async function saveShift() {
 }
 
 // The lines of a closed shift, for the screen and the printout. A line without an amount is a heading.
+// A cashier's copy (shift.blind) only has what they counted, not what the till should have held.
 function shiftLines(shift) {
+  if (shift.blind) {
+    const counted = (title, d, symbol) => [
+      [title],
+      ['Counted', moneyText(d.counted, symbol)],
+      ...(d.banked ? [['Taken out', moneyText(d.banked, symbol)]] : []),
+      ['Left for next shift', moneyText(d.left, symbol)]
+    ];
+    const lines = counted(tenderLabel(CASH_USD), shift.usd);
+    if (shift.zig) lines.push(...counted('ZiG cash', shift.zig, 'ZiG '));
+    return lines;
+  }
   const drawer = (title, d, symbol) => [
     [title],
     ['Opening cash', moneyText(d.opening, symbol)],
@@ -4724,8 +4805,203 @@ function printShift(shift) {
 }
 
 function reprintShift(entryId) {
-  const entry = financeEntries.find(e => e.id === entryId);
+  const entry = financeEntries.concat(shiftEntries).find(e => e.id === entryId);
   if (entry) printShift({ ...entry.shift, branch: entry.branch, user: entry.user, date: entry.date.toDate() });
+}
+
+// --- Open Shift ---
+// Before selling, the cashier counts the cash in the drawer and declares it. The shift's cash is
+// worked out from that amount, so each cashier answers only for their own shift. What the till
+// should have held at that moment is saved too, for the manager, but never shown to the cashier.
+var shiftStatus = null; // { branch, open } for the branch on screen; null until checked
+
+function showShiftStatus() {
+  const label = document.getElementById('shiftStatus');
+  const openBtn = document.getElementById('posOpenShiftBtn');
+  if (!label || !openBtn) return;
+  const branch = document.getElementById('activeBranch').value;
+  const known = shiftStatus && shiftStatus.branch === branch;
+  const open = known ? shiftStatus.open : null;
+  label.textContent = branch === "HQ" || !known ? '' : open ? `Shift open: ${open.by}, since ${open.at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'No shift open';
+  label.className = 'shift-status ' + (open ? 'is-open' : known && branch !== "HQ" ? 'is-closed' : '');
+  openBtn.style.display = branch === "HQ" || open ? 'none' : '';
+}
+
+// Checks which shift is open in this branch. A cashier with no open shift is asked to open one.
+async function refreshShiftStatus(promptCashier) {
+  const branch = document.getElementById('activeBranch').value;
+  if (branch === "HQ" || !currentTenantId()) { showShiftStatus(); return; }
+  try {
+    const doc = await tillDoc(branch).get();
+    shiftStatus = { branch: branch, open: openShiftOf(doc.exists ? doc.data({ serverTimestamps: 'estimate' }) : null) };
+  } catch (error) {
+    console.warn('Could not check the shift:', error.message);
+    return;
+  }
+  showShiftStatus();
+  if (promptCashier && currentUserRole === "Cashier" && !shiftStatus.open
+      && document.getElementById('view-pos').style.display === 'block') {
+    openOpenShift();
+  }
+}
+
+// Before a cashier's sale: true when a shift is open in this branch, or else asks them to open one
+async function ensureShiftOpen(branch) {
+  if (!shiftStatus || shiftStatus.branch !== branch) await refreshShiftStatus(false);
+  if (shiftStatus && shiftStatus.branch === branch && shiftStatus.open) return true;
+  if (!shiftStatus || shiftStatus.branch !== branch) return true; // couldn't check (offline with nothing saved): don't stop the sale
+  alert("Open your shift first: count the cash in the till and declare it.");
+  openOpenShift();
+  return false;
+}
+
+async function openOpenShift() {
+  const branch = document.getElementById('activeBranch').value;
+  if (branch === "HQ") return alert("Choose a branch first. Each branch has its own till.");
+  ['openCountUSD', 'openCountZiG'].forEach(id => { document.getElementById(id).value = ''; });
+  document.getElementById('openShiftSince').textContent = 'Loading...';
+  document.getElementById('openShiftZiG').style.display = 'none';
+  document.getElementById('saveOpenShiftBtn').disabled = true;
+  showLoadError('openShiftError', null);
+  document.getElementById('openShiftModal').style.display = 'flex';
+  try {
+    const till = await loadTill(branch);
+    if (till.open) {
+      document.getElementById('openShiftModal').style.display = 'none';
+      shiftStatus = { branch: branch, open: till.open };
+      showShiftStatus();
+      return alert(`${till.open.by}'s shift is already open here, since ${till.open.at.toLocaleString()}. Close it before opening a new one.`);
+    }
+    document.getElementById('openShiftSince').textContent = `${branch} · ${loggedInUser}`;
+    document.getElementById('openShiftZiG').style.display = till.hasZiG ? '' : 'none';
+    document.getElementById('saveOpenShiftBtn').disabled = false;
+    document.getElementById('openCountUSD').focus();
+  } catch (error) {
+    document.getElementById('openShiftSince').textContent = '';
+    showLoadError('openShiftError', navigator.onLine ? error : new Error("connect to the internet once, then try again."));
+  }
+}
+
+function closeOpenShiftModal() {
+  document.getElementById('openShiftModal').style.display = 'none';
+}
+
+async function saveOpenShift() {
+  const branch = document.getElementById('activeBranch').value;
+  const btn = document.getElementById('saveOpenShiftBtn');
+  btn.disabled = true;
+  btn.textContent = "Checking...";
+  try {
+    const till = await loadTill(branch);
+    if (till.open) { closeOpenShiftModal(); return alert(`${till.open.by}'s shift is already open here.`); }
+    const usdCount = readAmount('openCountUSD');
+    if (usdCount === null) return alert("Count the cash in the till and enter the amount. Enter 0 if it is empty.");
+    let zigCount = 0;
+    if (till.hasZiG) {
+      if (document.getElementById('openShiftZiG').style.display === 'none') {
+        document.getElementById('openShiftZiG').style.display = '';
+        return alert("There is ZiG cash in this till. Count that too.");
+      }
+      zigCount = readAmount('openCountZiG');
+      if (zigCount === null) return alert("Count the ZiG cash and enter the amount. Enter 0 if there is none.");
+    }
+    let check = `Open your shift with ${moneyText(usdCount)} in the till`;
+    if (till.hasZiG) check += ` and ${moneyText(zigCount, 'ZiG ')}`;
+    if (!confirm(`${check}?\n\nYou can't change it after.`)) return;
+
+    const declared = (count, drawer) => ({ expected: drawer.expected, counted: roundMoney(count), difference: roundMoney(count - drawer.expected) });
+    const usd = declared(usdCount, till.usd);
+    const zig = till.hasZiG ? declared(zigCount, till.zig) : null;
+    let description = `Declared ${moneyText(usd.counted)}, expected ${moneyText(usd.expected)}: ${differenceText(usd.difference)}`;
+    if (zig) description += `. Declared ${moneyText(zig.counted, 'ZiG ')}, expected ${moneyText(zig.expected, 'ZiG ')}: ${differenceText(zig.difference, 'ZiG ')}`;
+
+    const when = timeNow();
+    const batch = db.batch();
+    batch.set(db.collection('finance').doc(), {
+      date: when, branch: branch, tenantId: currentTenantId(), user: loggedInUser,
+      type: 'Shift Open', amount: 0, description: description, shift: { usd: usd, zig: zig }
+    });
+    batch.set(tillDoc(branch), { tenantId: currentTenantId(), branch: branch, openedAt: when, openedBy: loggedInUser, openUSD: usd.counted, openZiG: zig ? zig.counted : 0 }, { merge: true });
+    await commitOrQueue(batch, "Open Shift");
+
+    shiftStatus = { branch: branch, open: { at: new Date(), by: loggedInUser, usd: usd.counted, zig: zig ? zig.counted : 0 } };
+    showShiftStatus();
+    closeOpenShiftModal();
+    if (document.getElementById('view-shifts').style.display === 'block') loadShiftReports();
+  } catch (error) {
+    alert("The shift was not opened: " + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Open Shift";
+  }
+}
+
+// --- Shift Reports (managers and admins) ---
+var shiftEntries = [];
+let shiftsLoadId = 0;
+
+function setShiftsRange(daysBackStart, daysBackEnd) {
+  setDateRange('shifts', daysBackStart, daysBackEnd);
+  loadShiftReports();
+}
+
+async function loadShiftReports() {
+  if (!canManageStock()) return;
+  const loadId = ++shiftsLoadId;
+  const start = document.getElementById('shiftsStartDate').value;
+  const end = document.getElementById('shiftsEndDate').value;
+  const body = document.getElementById('shiftsTableBody');
+  shiftEntries = [];
+  showLoadError('shiftsError', null);
+  document.getElementById('shiftsTotals').style.display = 'none';
+  body.innerHTML = '<tr><td class="inv-empty">Loading shifts...</td></tr>';
+  markDateRange('shifts', 'shiftsRanges');
+  try {
+    const filters = [];
+    if (start) filters.push(['>=', new Date(start + 'T00:00:00')]);
+    if (end) filters.push(['<=', new Date(end + 'T23:59:59.999')]);
+    const entries = await fetchFinance(document.getElementById('activeBranch').value, filters);
+    if (loadId !== shiftsLoadId) return;
+    shiftEntries = entries.filter(e => isShiftRecord(e) && e.shift);
+    renderShiftReports();
+  } catch (error) {
+    if (loadId !== shiftsLoadId) return;
+    body.innerHTML = '<tr><td class="inv-empty">Nothing to show.</td></tr>';
+    showLoadError('shiftsError', error);
+  }
+}
+
+function renderShiftReports() {
+  const isHQ = document.getElementById('activeBranch').value === "HQ";
+  const usd = e => e.shift.usd || {};
+  const result = e => {
+    const parts = [differenceText(usd(e).difference)];
+    if (e.shift.zig) parts.push(differenceText(e.shift.zig.difference, 'ZiG '));
+    const bad = usd(e).difference || (e.shift.zig && e.shift.zig.difference);
+    return `<strong class="${bad ? 'money-out' : ''}">${escapeHtml(parts.join(' · '))}</strong>`;
+  };
+  const columns = [
+    { head: 'When', cls: 'inv-item', cell: e => `<strong>${escapeHtml(ENTRY_LABELS[e.type])}</strong><small>${e.date ? escapeHtml(e.date.toDate().toLocaleString()) : 'Unknown date'}</small>` },
+    { head: 'Cashier', cls: '', cell: e => escapeHtml(e.user) }
+  ];
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(e.branch) });
+  columns.push(
+    { head: 'Should have', cls: 'inv-num', cell: e => moneyText(usd(e).expected) + (e.shift.zig ? `<br><small>${moneyText(e.shift.zig.expected, 'ZiG ')}</small>` : '') },
+    { head: 'Counted', cls: 'inv-num', cell: e => moneyText(usd(e).counted) + (e.shift.zig ? `<br><small>${moneyText(e.shift.zig.counted, 'ZiG ')}</small>` : '') },
+    { head: 'Result', cls: 'inv-num hist-total', cell: result },
+    { head: 'Actions', cls: 'inv-actions', cell: e => e.type === 'Shift Close' ? `<button type="button" onclick="reprintShift('${escapeHtml(e.id)}')">Print</button>` : '' }
+  );
+  document.querySelector('#view-shifts thead').innerHTML = `<tr>${columns.map(c => `<th class="${c.cls}">${c.head}</th>`).join('')}</tr>`;
+  document.getElementById('shiftsTableBody').innerHTML = shiftEntries.map(e =>
+    `<tr>${columns.map(c => `<td class="${c.cls}" data-label="${c.head}">${c.cell(e)}</td>`).join('')}</tr>`
+  ).join('') || `<tr><td class="inv-empty" colspan="${columns.length}">No shifts opened or closed on these dates.</td></tr>`;
+
+  // Over and short, in the base currency, across opening and closing counts
+  const diffs = shiftEntries.map(e => Number(usd(e).difference) || 0);
+  document.getElementById('shifts-count').textContent = shiftEntries.filter(e => e.type === 'Shift Close').length;
+  document.getElementById('shifts-short').textContent = moneyText(diffs.filter(d => d < 0).reduce((a, d) => a - d, 0));
+  document.getElementById('shifts-over').textContent = moneyText(diffs.filter(d => d > 0).reduce((a, d) => a + d, 0));
+  document.getElementById('shiftsTotals').style.display = '';
 }
 
 // ==========================================

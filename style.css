@@ -192,6 +192,10 @@ p#tillOther { color: var(--text-main); font-weight: bold; }
 .form-modal-box p.shift-warning { padding: 10px 12px; background: #fef3c7; color: #78350f; border-radius: 6px; font-weight: bold; }
 .form-modal-box p.shift-warning:empty { display: none; }
 .shift-line { display: flex; justify-content: space-between; padding: 7px 0; border-bottom: 1px solid #e2e8f0; }
+.shift-status { padding: 5px 10px; border-radius: 4px; font-weight: bold; font-size: 0.9rem; }
+.shift-status:empty { display: none; }
+.shift-status.is-open { background: #d1fae5; color: #047857; }
+.shift-status.is-closed { background: #fef3c7; color: #78350f; }
 .shift-line.bad { color: #b91c1c; }
 .shift-line.good { color: #065f46; }
 

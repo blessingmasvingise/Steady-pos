@@ -472,6 +472,7 @@
       <div class="nav-item" id="nav-history" onclick="switchView('history')">Transaction History</div>
       <div class="nav-item" id="nav-insights" onclick="switchView('insights')">AI Insights</div>
       <div class="nav-item" id="nav-finance" onclick="switchView('finance')">Finance &amp; Till</div>
+      <div class="nav-item" id="nav-shifts" onclick="switchView('shifts')">🧾 Shift Reports</div>
       <div class="nav-item" id="nav-transfers" onclick="switchView('transfers')">Interbranch Transfers</div>
       <div class="nav-item" id="nav-laybys" onclick="switchView('laybys')">📦 Laybys</div>
       <div class="nav-item" id="nav-debtors" onclick="switchView('debtors')">🤝 Debtors</div>
@@ -692,6 +693,57 @@
               <button type="button" class="btn-primary" onclick="printShift(closedShift)">Print Report</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div id="openShiftModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="openShiftTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="openShiftTitle">Open shift</h2>
+          <p id="openShiftSince"></p>
+          <p id="openShiftError" class="load-error" role="alert" style="display: none;"></p>
+          <div class="form-group"><label for="openCountUSD">Cash in the till now (<span class="currency-symbol"></span>)</label><input type="number" id="openCountUSD" min="0" step="0.01"><small>Count the cash in the drawer before you start selling. Enter 0 if it is empty.</small></div>
+          <div id="openShiftZiG" class="form-group" style="display: none;"><label for="openCountZiG">ZiG cash in the till now</label><input type="number" id="openCountZiG" min="0" step="0.01"></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeOpenShiftModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveOpenShiftBtn" onclick="saveOpenShift()">Open Shift</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           SHIFT REPORTS: every shift opened and closed, for managers and admins
+           ========================================== -->
+      <div id="view-shifts" style="display: none;">
+        <div class="header no-print">
+          <h1>🧾 Shift Reports</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary" onclick="loadShiftReports()">Refresh</button>
+          </div>
+        </div>
+        <p class="no-print" style="color: var(--text-muted); margin: -10px 0 15px;">Each cashier declares the cash in the till when they open a shift and counts it when they close. Only managers and admins see what the till should have held and whether it was over or short.</p>
+        <p id="shiftsError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div class="inv-filters no-print">
+          <div class="hist-ranges" id="shiftsRanges">
+            <button type="button" data-range="0,0" onclick="setShiftsRange(0, 0)">Today</button>
+            <button type="button" data-range="1,1" onclick="setShiftsRange(1, 1)">Yesterday</button>
+            <button type="button" data-range="6,0" onclick="setShiftsRange(6, 0)">Last 7 days</button>
+            <button type="button" data-range="29,0" onclick="setShiftsRange(29, 0)">Last 30 days</button>
+          </div>
+          <div class="hist-dates">
+            <label>From <input type="date" id="shiftsStartDate" onchange="loadShiftReports()"></label>
+            <label>Until <input type="date" id="shiftsEndDate" onchange="loadShiftReports()"></label>
+          </div>
+        </div>
+        <div class="inv-totals" id="shiftsTotals" style="display: none;">
+          <div><span>Shifts closed</span><strong id="shifts-count"></strong></div>
+          <div><span>Total short</span><strong id="shifts-short" class="money-out"></strong></div>
+          <div><span>Total over</span><strong id="shifts-over"></strong></div>
+        </div>
+        <div class="table-scroll-container">
+          <table class="audit-table inv-table">
+            <thead></thead>
+            <tbody id="shiftsTableBody"><tr><td class="inv-empty">Loading shifts...</td></tr></tbody>
+          </table>
         </div>
       </div>
 
@@ -1178,7 +1230,10 @@
           <div style="display: flex; gap: 10px; align-items: center;">
             <span id="network-status" style="padding: 5px 10px; border-radius: 4px; font-weight: bold; background: #d1fae5; color: #047857;">🟢 Online</span>
             <button class="btn-primary" id="syncBtn" onclick="syncOfflineSales()" style="display: none; background-color: #f59e0b;">🔄 Sync Offline (<span id="offline-count">0</span>)</button>
+            <span id="shiftStatus" class="shift-status" aria-live="polite"></span>
+            <button class="btn-primary" id="posOpenShiftBtn" onclick="openOpenShift()" style="background-color: #10b981;">🔓 Open Shift</button>
             <button class="btn-primary" onclick="openCloseShift()" style="background-color: #3b82f6;">🧾 Close Shift</button>
+            <button class="btn-primary inv-secondary" id="posShiftReportsBtn" onclick="switchView('shifts')">Shift Reports</button>
             <button class="btn-primary" onclick="loadProducts()">Refresh Products</button>
           </div>
         </div>
@@ -1469,6 +1524,15 @@
               </div>
 
               <button class="btn-primary" onclick="uiAddCreditRule()" style="width: 100%; margin-bottom: 30px; background: #ef4444; font-size: 1.1rem; padding: 12px;">💾 Save Product Rule</button>
+
+              <h3 style="font-size: 1.1rem; margin-bottom: 5px;">Cashier credit limit</h3>
+              <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 10px;">The most a cashier can let one customer owe on a single credit sale (the total less the deposit). Managers and admins have no limit. Leave it blank for no limit, or enter 0 so cashiers can't make credit sales at all.</p>
+              <div style="display: flex; gap: 10px; margin-bottom: 5px; flex-wrap: wrap; align-items: center;">
+                <label for="cashierCreditLimit" style="font-weight: 600;">Limit (<span class="currency-symbol"></span>)</label>
+                <input type="number" id="cashierCreditLimit" min="0" step="0.01" placeholder="No limit" style="flex: 1; min-width: 120px; max-width: 200px;">
+                <button class="btn-primary" onclick="saveCashierCreditLimit()" style="background: #ef4444;">Save Limit</button>
+              </div>
+              <p id="cashierCreditLimitNow" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 30px;"></p>
 
               <h3 style="font-size: 1.1rem; margin-bottom: 10px;">Active Portfolio Rules</h3>
               <div class="table-scroll-container">
@@ -1856,6 +1920,10 @@
       function switchView(viewName) {
         // Screens the shop's plan doesn't include offer an upgrade instead (planBlocksView in app.js)
         if (typeof planBlocksView === 'function' && planBlocksView(viewName)) return;
+        // Cashiers only get the till, laybys and debtors (cashierMayOpen in app.js)
+        if (typeof cashierMayOpen === 'function' && !cashierMayOpen(viewName)) viewName = 'pos';
+        document.getElementById('view-shifts').style.display = 'none';
+        document.getElementById('nav-shifts').classList.remove('active');
         document.getElementById('view-dashboard').style.display = 'none';
         document.getElementById('view-inventory').style.display = 'none';
         document.getElementById('view-pos').style.display = 'none';
@@ -1893,6 +1961,11 @@
           if(typeof showPOSProducts === 'function') showPOSProducts();
           if(document.getElementById('nav-pos')) document.getElementById('nav-pos').classList.add('active');
           if(typeof loadProducts === 'function') loadProducts();
+          if(typeof refreshShiftStatus === 'function') refreshShiftStatus(true);
+        } else if (viewName === 'shifts') {
+          document.getElementById('view-shifts').style.display = 'block';
+          document.getElementById('nav-shifts').classList.add('active');
+          if(typeof setShiftsRange === 'function') setShiftsRange(6, 0);
         } else if (viewName === 'inventory') {
           document.getElementById('view-inventory').style.display = 'block';
           document.getElementById('nav-inventory').classList.add('active');
