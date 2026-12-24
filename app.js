@@ -1557,6 +1557,7 @@ function applyUserRoles(user) {
   ['laybyTotals', 'creditTotals'].forEach(id => { document.getElementById(id).style.display = cashier ? 'none' : ''; });
   document.getElementById('posShiftReportsBtn').style.display = cashier ? 'none' : '';
   shiftStatus = null; // whose shift is open is checked again for this person
+  if (cashier) stopWatchingShiftReports(); else watchShiftReports(); // closed-shift alerts are for managers
   applyPlanToUI(); // and hide what the shop's plan doesn't include
   branchChanged(); 
 }
@@ -4642,6 +4643,7 @@ async function confirmVoidEntry() {
 // The cashier counts the cash before seeing what it should be, so the count is honest.
 let shiftRecount = false; // the first count didn't match, and they have been asked to count again
 let closedShift = null;   // the shift just closed, for printing
+var shiftLogoutPending = false; // a cashier closed their shift: log them out when they leave the report
 
 async function openCloseShift() {
   const branch = document.getElementById('activeBranch').value;
@@ -4670,6 +4672,11 @@ async function openCloseShift() {
 
 function closeShiftModal() {
   document.getElementById('shiftModal').style.display = 'none';
+  // A cashier's shift is over once it is closed: back to the PIN screen
+  if (shiftLogoutPending) {
+    shiftLogoutPending = false;
+    systemLogout();
+  }
 }
 
 // Counted cash and cash taken out, for one currency. Returns an error message if they don't make sense.
@@ -4721,7 +4728,8 @@ async function saveShift() {
 
     const when = timeNow();
     const shift = { since: firebase.firestore.Timestamp.fromDate(till.since), usd: usd, zig: zig, other: till.other,
-      openedBy: till.open ? till.open.by : null };
+      openedBy: till.open ? till.open.by : null,
+      openedAt: till.open ? firebase.firestore.Timestamp.fromDate(till.open.at) : null };
     const common = { date: when, branch: branch, tenantId: currentTenantId(), user: loggedInUser };
     const batch = db.batch();
     let description = `Counted ${moneyText(usd.counted)}, expected ${moneyText(usd.expected)}: ${differenceText(usd.difference)}`;
@@ -4733,7 +4741,13 @@ async function saveShift() {
       const rate = globalExchangeRates.ZiG || 1;
       batch.set(db.collection('finance').doc(), { ...common, type: 'Cash Banked', amount: roundMoney(zig.banked / rate), rate: rate, tender: CASH_ZIG, description: `Taken out at Close Shift: ${moneyText(zig.banked, 'ZiG ')}` });
     }
-    batch.set(tillDoc(branch), { tenantId: currentTenantId(), branch: branch, closedAt: when, closedBy: loggedInUser, leftUSD: usd.left, leftZiG: zig ? zig.left : 0 });
+    // The till record also carries this shift's report, which the owner's and managers' devices
+    // watch (watchShiftReports), so they hear about it the moment it is closed
+    const report = (d) => d && { opening: d.opening, expected: d.expected, counted: d.counted, difference: d.difference, banked: d.banked };
+    batch.set(tillDoc(branch), {
+      tenantId: currentTenantId(), branch: branch, closedAt: when, closedBy: loggedInUser, leftUSD: usd.left, leftZiG: zig ? zig.left : 0,
+      lastReport: { openedBy: shift.openedBy, openedAt: shift.openedAt, closedBy: loggedInUser, closedAt: when, usd: report(usd), zig: report(zig) }
+    });
     const confirmed = await commitOrQueue(batch, "Close Shift");
 
     closedShift = { ...shift, branch: branch, user: loggedInUser, date: new Date(), blind: currentUserRole === "Cashier" };
@@ -4753,6 +4767,13 @@ async function saveShift() {
 // The lines of a closed shift, for the screen and the printout. A line without an amount is a heading.
 // A cashier's copy (shift.blind) only has what they counted, not what the till should have held.
 function shiftLines(shift) {
+  const times = [];
+  if (shift.openedAt) times.push(['Opened', `${shift.openedBy || ''}, ${shift.openedAt.toDate().toLocaleString()}`.replace(/^, /, '')]);
+  if (shift.date) times.push(['Closed', `${shift.user || ''}, ${shift.date.toLocaleString()}`.replace(/^, /, '')]);
+  return times.concat(shiftCashLines(shift));
+}
+
+function shiftCashLines(shift) {
   if (shift.blind) {
     const counted = (title, d, symbol) => [
       [title],
@@ -4783,6 +4804,9 @@ function shiftLines(shift) {
 }
 
 function showShiftResult(shift, confirmed) {
+  shiftLogoutPending = !!shift.blind;
+  document.getElementById('shiftLogoutNote').style.display = shift.blind ? '' : 'none';
+  document.getElementById('shiftDoneBtn').textContent = shift.blind ? 'Log Out' : 'Done';
   document.getElementById('shiftForm').style.display = 'none';
   document.getElementById('shiftOffline').style.display = confirmed ? 'none' : '';
   document.getElementById('shiftLines').innerHTML = shiftLines(shift).map(([label, value, style]) => value === undefined
@@ -4934,6 +4958,71 @@ async function saveOpenShift() {
     btn.disabled = false;
     btn.textContent = "Open Shift";
   }
+}
+
+// --- Telling the owner and managers when a shift closes ---
+// Each branch's till record carries the report of its last closed shift (saveShift). Owner, Admin
+// and Manager sessions watch those few records, and show every close they haven't seen yet,
+// including ones made while this device was off. Seen ones are remembered on this device.
+var stopShiftAlerts = null;
+var shiftAlertReports = [];
+
+function shiftSeenKey() {
+  return 'scShiftSeen_' + currentTenantId();
+}
+
+function shiftSeenAt() {
+  let seen = 0;
+  try { seen = Number(localStorage.getItem(shiftSeenKey())) || 0; } catch (e) {}
+  return Math.max(seen, Date.now() - 7 * 24 * 60 * 60 * 1000); // nothing older than a week
+}
+
+function watchShiftReports() {
+  if (stopShiftAlerts || !currentTenantId()) return;
+  stopShiftAlerts = db.collection('settings').where('tenantId', '==', currentTenantId()).onSnapshot(snap => {
+    const seen = shiftSeenAt();
+    shiftAlertReports = snap.docs
+      .filter(doc => doc.id.startsWith('till_'))
+      .map(doc => ({ branch: doc.data().branch, ...(doc.data({ serverTimestamps: 'estimate' }).lastReport || {}) }))
+      .filter(r => r.closedAt && r.closedAt.toMillis() > seen && r.closedBy !== loggedInUser)
+      .sort((a, b) => b.closedAt.toMillis() - a.closedAt.toMillis());
+    renderShiftAlerts();
+  }, error => console.warn('Could not watch for closed shifts:', error.message));
+}
+
+function stopWatchingShiftReports() {
+  if (stopShiftAlerts) { stopShiftAlerts(); stopShiftAlerts = null; }
+  shiftAlertReports = [];
+  renderShiftAlerts();
+}
+
+function shiftAlertText(r) {
+  const time = t => t.toDate().toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  const usd = r.usd || {};
+  let text = `${r.closedBy} closed the shift at ${r.branch}. `;
+  text += r.openedAt ? `Opened ${time(r.openedAt)} with ${moneyText(usd.opening)}` : `Started with ${moneyText(usd.opening)}`;
+  text += `, closed ${time(r.closedAt)}. Should have ${moneyText(usd.expected)}, counted ${moneyText(usd.counted)}: ${differenceText(usd.difference)}.`;
+  if (r.zig) text += ` ZiG: should have ${moneyText(r.zig.expected, 'ZiG ')}, counted ${moneyText(r.zig.counted, 'ZiG ')}: ${differenceText(r.zig.difference, 'ZiG ')}.`;
+  return text;
+}
+
+function renderShiftAlerts() {
+  const box = document.getElementById('shift-alerts');
+  if (!box) return;
+  box.innerHTML = shiftAlertReports.map(r => {
+    const off = (r.usd && r.usd.difference) || (r.zig && r.zig.difference);
+    return `<div class="plan-banner ${off ? 'bad' : ''}"><span>🧾 ${escapeHtml(shiftAlertText(r))}</span></div>`;
+  }).join('');
+  if (shiftAlertReports.length) {
+    box.innerHTML += `<div class="shift-alert-actions"><button type="button" onclick="dismissShiftAlerts(true)">See Shift Reports</button><button type="button" onclick="dismissShiftAlerts(false)">Dismiss</button></div>`;
+  }
+}
+
+function dismissShiftAlerts(open) {
+  try { localStorage.setItem(shiftSeenKey(), String(Date.now())); } catch (e) {}
+  shiftAlertReports = [];
+  renderShiftAlerts();
+  if (open) switchView('shifts');
 }
 
 // --- Shift Reports (managers and admins) ---

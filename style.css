@@ -612,3 +612,7 @@ dialog.sa-dialog { margin: auto; }
 .bill-msg { margin-top: 14px; font-size: 0.95rem; font-weight: 600; color: var(--sc-navy); line-height: 1.5; }
 .bill-msg.good { color: #15803d; }
 @media (max-width: 700px) { .bill-plans { grid-template-columns: 1fr; } }
+#shift-alerts .plan-banner { margin-bottom: 8px; }
+.shift-alert-actions { display: flex; gap: 10px; justify-content: flex-end; margin-bottom: 18px; }
+.shift-alert-actions button { padding: 8px 16px; border-radius: 6px; border: none; background: var(--sc-navy); color: white; font-weight: 700; cursor: pointer; }
+.shift-alert-actions button + button { background: #e2e8f0; color: var(--sc-navy); }

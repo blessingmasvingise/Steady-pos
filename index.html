@@ -490,6 +490,8 @@
 
     <main class="main-content">
       <!-- Free trial / plan running out (renderPlanBanner in app.js) -->
+      <!-- Shifts closed since a manager or admin last looked (watchShiftReports in app.js) -->
+      <div id="shift-alerts" role="status" aria-live="polite"></div>
       <div id="plan-banner" class="plan-banner" style="display: none;" role="status">
         <span id="planBannerText"></span>
         <button type="button" id="planBannerBtn" onclick="openBilling()">Choose a plan</button>
@@ -687,9 +689,10 @@
           <div id="shiftResult" style="display: none;">
             <p class="saved-note">The shift is closed and saved.</p>
             <p id="shiftOffline" class="sale-modal-offline" style="display: none;">Saved on this device. It will upload by itself when the internet is back. Sales made on other devices may be missing from it.</p>
+            <p id="shiftLogoutNote" style="display: none;">Your shift report has gone to the manager and the owner. Print a copy if you need one, then press Log Out.</p>
             <div id="shiftLines"></div>
             <div class="sale-modal-actions">
-              <button type="button" class="pos-back-btn" onclick="closeShiftModal()">Done</button>
+              <button type="button" class="pos-back-btn" id="shiftDoneBtn" onclick="closeShiftModal()">Done</button>
               <button type="button" class="btn-primary" onclick="printShift(closedShift)">Print Report</button>
             </div>
           </div>
