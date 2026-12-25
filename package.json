@@ -7,6 +7,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "firebase-admin": "^14.7.0"
   },
   "overrides": {

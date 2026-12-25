@@ -108,8 +108,11 @@ export function smsLocalhostMessages(body) {
   }
   const choice = p.button_id || p.list_id || p.reply_id || p.interactive_id ||
     (p.interactive && (p.interactive.id || (p.interactive.list_reply || p.interactive.button_reply || {}).id));
-  if (choice) return [{ from: String(from), choice: String(choice) }];
-  return [{ from: String(from), text: String(p.body || p.message || p.text || '') }];
+  // The message id lets the sales bot skip a message that is delivered twice
+  const id = p.provider_message_id || p.message_id;
+  const extra = id ? { id: String(id) } : {};
+  if (choice) return [{ from: String(from), choice: String(choice), ...extra }];
+  return [{ from: String(from), text: String(p.body || p.message || p.text || ''), ...extra }];
 }
 
 // ---------- Meta WhatsApp Cloud API ----------
