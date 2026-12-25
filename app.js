@@ -7065,7 +7065,9 @@ const PAYROLL_DEFAULTS = {
   nssaRate: 4.5,        // employee's share, % of insurable earnings
   employerNssaRate: 4.5,
   nssaCeiling: 700,     // most earnings NSSA is worked out on, per month (0 = no limit)
-  nssaBeforeTax: true   // the employee's NSSA comes off before PAYE is worked out
+  nssaBeforeTax: true,  // the employee's NSSA comes off before PAYE is worked out
+  annualLeaveDays: 22,  // working days of annual leave a year, unless set on the employee
+  workingDaysPerMonth: 26 // a day's pay for unpaid leave = basic salary / this
 };
 
 let payrollRates = null;      // as saved, or null if never saved (the defaults are used)
@@ -7137,10 +7139,12 @@ function worksInPeriod(emp, period) {
   return true;
 }
 
-function slipFromEmployee(emp, period, rates) {
+function slipFromEmployee(emp, period, rates, unpaidDays) {
   const earnings = [{ name: 'Basic salary', amount: Number(emp.basicSalary) || 0, taxable: true }]
     .concat((emp.allowances || []).map(a => ({ name: a.name, amount: a.amount, taxable: a.taxable !== false })));
-  const sums = calcPayslip(earnings, emp.deductions || [], rates);
+  const deductions = (emp.deductions || []).slice();
+  if (unpaidDays > 0) deductions.push({ name: `Unpaid leave (${unpaidDays} day${unpaidDays === 1 ? '' : 's'})`, amount: unpaidLeaveDeduction(emp, unpaidDays, rates) });
+  const sums = calcPayslip(earnings, deductions, rates);
   return Object.assign({
     employeeId: emp.id, employeeName: emp.name, empNo: emp.empNo || '', jobTitle: emp.jobTitle || '',
     branch: emp.branch || 'HQ', idNumber: emp.idNumber || '', nssaNumber: emp.nssaNumber || '',
@@ -7156,12 +7160,12 @@ async function openHR() {
 }
 
 function loadHR() {
-  if (hrTab === 'payroll') loadPayroll(); else if (hrTab === 'rates') showPayRates(); else loadEmployees();
+  if (hrTab === 'payroll') loadPayroll(); else if (hrTab === 'leave') loadLeave(); else if (hrTab === 'rates') showPayRates(); else loadEmployees();
 }
 
 function showHRTab(tab) {
   hrTab = tab;
-  ['employees', 'payroll', 'rates'].forEach(t => {
+  ['employees', 'payroll', 'leave', 'rates'].forEach(t => {
     document.getElementById('hr-' + t).style.display = t === tab ? 'block' : 'none';
     const btn = document.querySelector(`#hrTabs [data-tab="${t}"]`);
     if (btn) btn.setAttribute('aria-pressed', t === tab ? 'true' : 'false');
@@ -7288,6 +7292,7 @@ function openEmployeeModal(id) {
   set('empIdNumber', emp && emp.idNumber);
   set('empAddress', emp && emp.address);
   set('empStart', emp ? emp.startDate : toDateInput(new Date()));
+  set('empLeaveDays', emp ? emp.annualLeaveDays : '');
   set('empBasic', emp ? emp.basicSalary : '');
   set('empNssaNo', emp && emp.nssaNumber);
   set('empPayMethod', (emp && emp.payMethod) || 'Bank');
@@ -7314,6 +7319,7 @@ async function saveEmployee() {
   if (!name) return alert("Enter the employee's name.");
   if (!(basic >= 0) || value('empBasic') === '') return alert("Enter the basic monthly salary (0 or more).");
   if (!value('empStart')) return alert("Enter the date they started.");
+  if (value('empLeaveDays') !== '' && !(Number(value('empLeaveDays')) >= 0)) return alert("Enter the annual leave days as 0 or more, or leave it blank.");
   const allowances = readPayLines('empAllowances', true).filter(l => l.name || l.amount);
   const deductions = readPayLines('empDeductions', false).filter(l => l.name || l.amount);
   if ([...allowances, ...deductions].some(l => !l.name || !(l.amount > 0))) return alert("Each allowance and deduction needs a name and an amount above 0, or remove the empty line.");
@@ -7321,6 +7327,7 @@ async function saveEmployee() {
   const record = {
     name: name, empNo: value('empNo'), jobTitle: value('empJob'), phone: value('empPhone'), email: value('empEmail'),
     idNumber: value('empIdNumber'), address: value('empAddress'), startDate: value('empStart'),
+    annualLeaveDays: value('empLeaveDays') === '' ? null : Number(value('empLeaveDays')),
     basicSalary: roundMoney(basic), branch: value('empBranch'), nssaNumber: value('empNssaNo'),
     payMethod: value('empPayMethod'), payAccount: value('empPayAccount'), nextOfKin: value('empNextOfKin'),
     notes: value('empNotes'), allowances: allowances, deductions: deductions, tenantId: currentTenantId()
@@ -7448,9 +7455,11 @@ async function makePayslips() {
   btn.disabled = true;
   try {
     const rates = hrRates();
+    const year = Number(period.slice(0, 4));
+    const leave = (await Promise.all([fetchLeave({ year }), fetchLeave({ year: year - 1 })])).flat(); // leave from December can run into January
     const batch = db.batch();
     missing.forEach(e => batch.set(db.collection('payslips').doc(`${e.id}_${period}`),
-      Object.assign(slipFromEmployee(e, period, rates), { createdBy: loggedInUser, date: timeNow() })));
+      Object.assign(slipFromEmployee(e, period, rates, unpaidDaysIn(leave, e.id, period)), { createdBy: loggedInUser, date: timeNow() })));
     await commitOrQueue(batch, `Payslips for ${periodLabel(period)}`);
     loadPayroll();
   } catch (error) {
@@ -7713,6 +7722,8 @@ function showPayRates() {
   document.getElementById('rateNssa').value = r.nssaRate;
   document.getElementById('rateNssaEmployer').value = r.employerNssaRate;
   document.getElementById('rateNssaCeiling').value = r.nssaCeiling;
+  document.getElementById('rateLeaveDays').value = r.annualLeaveDays;
+  document.getElementById('rateWorkDays').value = r.workingDaysPerMonth;
   document.getElementById('rateNssaBeforeTax').checked = !!r.nssaBeforeTax;
   document.querySelectorAll('#hr-rates input, #hr-rates button.rates-edit').forEach(el => { el.disabled = !admin; });
   document.getElementById('ratesAdminOnly').style.display = admin ? 'none' : '';
@@ -7779,6 +7790,10 @@ async function savePayRates() {
   };
   if ([rates.aidsLevy, rates.nssaRate, rates.employerNssaRate].some(v => !(v >= 0 && v <= 100))) return alert("Percentages must be between 0 and 100.");
   if (!(rates.nssaCeiling >= 0)) return alert("Enter the NSSA ceiling as 0 or more (0 = no limit).");
+  rates.annualLeaveDays = num('rateLeaveDays');
+  rates.workingDaysPerMonth = num('rateWorkDays');
+  if (!(rates.annualLeaveDays >= 0 && rates.annualLeaveDays <= 365)) return alert("Enter the annual leave days as 0 or more.");
+  if (!(rates.workingDaysPerMonth >= 1 && rates.workingDaysPerMonth <= 31)) return alert("Enter the working days in a month, between 1 and 31.");
   try {
     await db.collection('settings').doc('payroll_' + currentTenantId())
       .set(Object.assign(rates, { tenantId: currentTenantId(), checkedBy: loggedInUser, checkedAt: timeNow() }));
@@ -7788,4 +7803,245 @@ async function savePayRates() {
   } catch (error) {
     alert("The pay rates were not saved: " + error.message);
   }
+}
+
+// ---------- Leave: annual (vacation), sick, maternity, compassionate and unpaid ----------
+// leave: one record per stretch of leave. Only annual leave uses up the yearly entitlement;
+// unpaid leave is taken off that month's pay when the payslips are made.
+const LEAVE_TYPES = {
+  annual: 'Annual leave', sick: 'Sick leave', maternity: 'Maternity leave',
+  compassionate: 'Compassionate leave', unpaid: 'Unpaid leave', other: 'Other leave'
+};
+let hrLeave = [];   // this year's leave records (not cancelled ones)
+
+function dateOnly(text) {
+  const [y, m, d] = String(text).split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+// Working days from one date to another, both included. Shops open on Saturdays, so only Sundays are left out.
+function workingDaysBetween(from, to) {
+  if (!from || !to || to < from) return 0;
+  let n = 0;
+  for (let d = dateOnly(from); d <= dateOnly(to); d.setDate(d.getDate() + 1)) if (d.getDay() !== 0) n++;
+  return n;
+}
+
+// The year's annual leave for one employee: the full amount, or a share of it in the year they started
+function leaveEntitlement(emp, year, rates) {
+  const r = Object.assign({}, PAYROLL_DEFAULTS, rates || {});
+  const full = emp.annualLeaveDays === null || emp.annualLeaveDays === undefined || emp.annualLeaveDays === ''
+    ? Number(r.annualLeaveDays) || 0 : Number(emp.annualLeaveDays) || 0;
+  const start = emp.startDate ? dateOnly(emp.startDate) : null;
+  if (!start || start.getFullYear() < year) return full;
+  if (start.getFullYear() > year) return 0;
+  const monthsWorked = 12 - start.getMonth() - (start.getDate() > 15 ? 1 : 0);
+  return Math.round(full * monthsWorked / 12 * 2) / 2; // to the nearest half day
+}
+
+function leaveTaken(records, empId, type, year) {
+  return records.filter(l => l.employeeId === empId && l.status !== 'Cancelled' && l.type === type && String(l.startDate).startsWith(String(year)))
+    .reduce((s, l) => s + (Number(l.days) || 0), 0);
+}
+
+function onLeaveOn(records, empId, day) {
+  return records.find(l => l.employeeId === empId && l.status !== 'Cancelled' && l.startDate <= day && l.endDate >= day) || null;
+}
+
+// Unpaid leave days that fall in a pay month. A stretch that runs into the next month is split by working days.
+function unpaidDaysIn(records, empId, period) {
+  const [y, m] = period.split('-').map(Number);
+  const first = `${period}-01`;
+  const last = `${period}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+  return records.filter(l => l.employeeId === empId && l.status !== 'Cancelled' && l.type === 'unpaid' && l.startDate <= last && l.endDate >= first)
+    .reduce((s, l) => {
+      if (l.startDate >= first && l.endDate <= last) return s + (Number(l.days) || 0);
+      const all = workingDaysBetween(l.startDate, l.endDate) || 1;
+      const inMonth = workingDaysBetween(l.startDate > first ? l.startDate : first, l.endDate < last ? l.endDate : last);
+      return s + Math.round((Number(l.days) || 0) * inMonth / all * 2) / 2;
+    }, 0);
+}
+
+function unpaidLeaveDeduction(emp, days, rates) {
+  const r = Object.assign({}, PAYROLL_DEFAULTS, rates || {});
+  const perDay = (Number(emp.basicSalary) || 0) / (Number(r.workingDaysPerMonth) || 26);
+  return roundMoney(Math.min(Number(emp.basicSalary) || 0, perDay * days));
+}
+
+async function fetchLeave(filter) {
+  let q = db.collection('leave').where('tenantId', '==', currentTenantId());
+  if (filter && filter.year) q = q.where('year', '==', filter.year);
+  const snap = await q.get();
+  return snap.docs.map(doc => Object.assign({ id: doc.id }, doc.data())).filter(l => l.status !== 'Cancelled');
+}
+
+async function loadLeave() {
+  const loadId = ++hrLoadId;
+  showLoadError('hrError', null);
+  const yearBox = document.getElementById('leaveYear');
+  if (!yearBox.value) yearBox.value = String(new Date().getFullYear());
+  const year = Number(yearBox.value) || new Date().getFullYear();
+  document.getElementById('leaveBalanceBody').innerHTML = '<tr><td class="inv-empty" colspan="8">Loading leave...</td></tr>';
+  try {
+    const [emps, leave] = await Promise.all([
+      db.collection('employees').where('tenantId', '==', currentTenantId()).get(),
+      fetchLeave({ year })
+    ]);
+    if (loadId !== hrLoadId) return;
+    hrEmployees = emps.docs.map(doc => Object.assign({ id: doc.id }, doc.data())).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    hrLeave = leave;
+    renderLeave();
+  } catch (error) {
+    if (loadId !== hrLoadId) return;
+    document.getElementById('leaveBalanceBody').innerHTML = '<tr><td class="inv-empty" colspan="8">Nothing to show.</td></tr>';
+    showLoadError('hrError', error);
+  }
+}
+
+function renderLeave() {
+  const year = Number(document.getElementById('leaveYear').value) || new Date().getFullYear();
+  const today = toDateInput(new Date());
+  const rates = hrRates();
+  const staff = branchEmployees().filter(e => e.status !== 'Left' || String(e.leftDate || '') >= `${year}-01-01`);
+  const ids = new Set(staff.map(e => e.id));
+  const awayNow = staff.filter(e => onLeaveOn(hrLeave, e.id, today));
+  document.getElementById('leave-away-now').textContent = awayNow.length ? awayNow.map(e => e.name).join(', ') : 'Nobody';
+  document.getElementById('leaveBalanceBody').innerHTML = staff.length ? staff.map(e => {
+    const entitled = leaveEntitlement(e, year, rates);
+    const annual = leaveTaken(hrLeave, e.id, 'annual', year);
+    const left = entitled - annual;
+    const now = onLeaveOn(hrLeave, e.id, today);
+    return `<tr>
+      <td class="inv-item"><b>${escapeHtml(e.name)}</b>${now ? `<br><span class="q-badge q-expired">On ${escapeHtml(LEAVE_TYPES[now.type] || 'leave').toLowerCase()} until ${escapeHtml(now.endDate)}</span>` : ''}</td>
+      <td class="inv-num" data-label="Annual leave">${entitled}</td>
+      <td class="inv-num" data-label="Annual taken">${annual}</td>
+      <td class="inv-num" data-label="Days left"><b class="${left < 0 ? 'money-out' : ''}">${left}</b></td>
+      <td class="inv-num" data-label="Sick">${leaveTaken(hrLeave, e.id, 'sick', year)}</td>
+      <td class="inv-num" data-label="Unpaid">${leaveTaken(hrLeave, e.id, 'unpaid', year)}</td>
+      <td class="inv-num" data-label="Other">${['maternity', 'compassionate', 'other'].reduce((s, t) => s + leaveTaken(hrLeave, e.id, t, year), 0)}</td>
+      <td class="inv-actions no-print" data-label="Actions"><button type="button" onclick="openLeaveModal('${e.id}')">+ Leave</button></td>
+    </tr>`;
+  }).join('') : '<tr><td class="inv-empty" colspan="8">No employees yet. Add them on the Employees tab.</td></tr>';
+
+  const records = hrLeave.filter(l => ids.has(l.employeeId)).sort((a, b) => String(b.startDate).localeCompare(String(a.startDate)));
+  document.getElementById('leaveRecordsBody').innerHTML = records.length ? records.map(l => `
+    <tr>
+      <td class="inv-item"><b>${escapeHtml(l.employeeName)}</b></td>
+      <td data-label="Type">${escapeHtml(LEAVE_TYPES[l.type] || l.type)}</td>
+      <td data-label="Dates">${escapeHtml(l.startDate)}${l.endDate !== l.startDate ? ' to ' + escapeHtml(l.endDate) : ''}</td>
+      <td class="inv-num" data-label="Days">${Number(l.days) || 0}</td>
+      <td data-label="Note">${escapeHtml(l.note || '')}<small>${escapeHtml(l.recordedBy || '')}</small></td>
+      <td class="inv-actions no-print" data-label="Actions"><button type="button" class="inv-delete" onclick="cancelLeave('${l.id}')">Cancel</button></td>
+    </tr>`).join('') : `<tr><td class="inv-empty" colspan="6">No leave recorded in ${year}.</td></tr>`;
+}
+
+function openLeaveModal(empId) {
+  if (!canManageStock()) return;
+  const staff = branchEmployees().filter(e => e.status !== 'Left');
+  if (!staff.length) return alert("Add the employee on the Employees tab first.");
+  const select = document.getElementById('leaveEmployee');
+  select.innerHTML = staff.map(e => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.name)}</option>`).join('');
+  select.value = empId && staff.some(e => e.id === empId) ? empId : staff[0].id;
+  const today = toDateInput(new Date());
+  document.getElementById('leaveType').value = 'annual';
+  document.getElementById('leaveStart').value = today;
+  document.getElementById('leaveEnd').value = today;
+  document.getElementById('leaveNote').value = '';
+  leaveDatesChanged();
+  document.getElementById('leaveModal').style.display = 'flex';
+}
+
+function closeLeaveModal() {
+  document.getElementById('leaveModal').style.display = 'none';
+}
+
+function leaveDatesChanged() {
+  const from = document.getElementById('leaveStart').value;
+  const to = document.getElementById('leaveEnd').value;
+  document.getElementById('leaveDays').value = workingDaysBetween(from, to);
+  leaveTypeChanged();
+}
+
+function leaveTypeChanged() {
+  const emp = hrEmployees.find(e => e.id === document.getElementById('leaveEmployee').value);
+  const type = document.getElementById('leaveType').value;
+  const days = Number(document.getElementById('leaveDays').value) || 0;
+  const start = document.getElementById('leaveStart').value;
+  const year = Number(String(start).slice(0, 4)) || new Date().getFullYear();
+  let note = '';
+  if (emp && type === 'annual') {
+    const left = leaveEntitlement(emp, year, hrRates()) - leaveTaken(hrLeave, emp.id, 'annual', year);
+    note = `${emp.name} has ${left} day${left === 1 ? '' : 's'} of annual leave left in ${year}` + (days > left ? '. This is more than that.' : '.');
+  } else if (emp && type === 'unpaid') {
+    note = `About ${moneyText(unpaidLeaveDeduction(emp, days, hrRates()))} will come off the basic salary on that month's payslip, if the payslip hasn't been made yet.`;
+  }
+  document.getElementById('leaveHint').textContent = note;
+}
+
+async function saveLeave() {
+  if (!canManageStock()) return;
+  const emp = hrEmployees.find(e => e.id === document.getElementById('leaveEmployee').value);
+  const type = document.getElementById('leaveType').value;
+  const from = document.getElementById('leaveStart').value;
+  const to = document.getElementById('leaveEnd').value;
+  const days = Math.round((Number(document.getElementById('leaveDays').value) || 0) * 2) / 2;
+  if (!emp) return alert("Choose the employee.");
+  if (!from || !to) return alert("Enter the first and last day of the leave.");
+  if (to < from) return alert("The last day can't be before the first day.");
+  if (!(days > 0)) return alert("Enter how many working days the leave takes (half days are fine, e.g. 0.5).");
+  if (days > workingDaysBetween(from, to) + 0.001 && !confirm(`${days} days is more than the ${workingDaysBetween(from, to)} working days (Monday to Saturday) between those dates. Save anyway?`)) return;
+  const year = Number(from.slice(0, 4));
+  const list = year === Number(document.getElementById('leaveYear').value) ? hrLeave : await fetchLeave({ year });
+  const clash = list.find(l => l.employeeId === emp.id && l.startDate <= to && l.endDate >= from);
+  if (clash && !confirm(`${emp.name} already has ${LEAVE_TYPES[clash.type] || 'leave'} from ${clash.startDate} to ${clash.endDate}, which overlaps. Save this as well?`)) return;
+  if (type === 'annual') {
+    const left = leaveEntitlement(emp, year, hrRates()) - leaveTaken(list, emp.id, 'annual', year);
+    if (days > left && !confirm(`${emp.name} only has ${left} day${left === 1 ? '' : 's'} of annual leave left in ${year}. Save ${days} days anyway?`)) return;
+  }
+  const btn = document.getElementById('saveLeaveBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('leave').doc(), {
+      employeeId: emp.id, employeeName: emp.name, branch: emp.branch || 'HQ', type, startDate: from, endDate: to, days,
+      year, note: document.getElementById('leaveNote').value.trim(), status: 'Approved',
+      recordedBy: loggedInUser, recordedAt: timeNow(), tenantId: currentTenantId()
+    });
+    await commitOrQueue(batch, `${LEAVE_TYPES[type]} for ${emp.name}`);
+    closeLeaveModal();
+    if (type === 'unpaid') {
+      const months = [from.slice(0, 7), to.slice(0, 7)];
+      const made = await db.collection('payslips').where('tenantId', '==', currentTenantId()).where('employeeId', '==', emp.id).get();
+      const already = made.docs.map(d => d.data()).filter(s => months.includes(s.period));
+      if (already.length) alert(`${emp.name}'s payslip for ${already.map(s => periodLabel(s.period)).join(' and ')} was already made, so the unpaid days were not taken off it.\n\nOpen Payroll & payslips and edit it${already.some(s => s.status === 'Paid') ? ' (a paid payslip can no longer be changed)' : ''}.`);
+    }
+    loadLeave();
+  } catch (error) {
+    alert("The leave was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function cancelLeave(id) {
+  const rec = hrLeave.find(l => l.id === id);
+  if (!rec || !canManageStock()) return;
+  if (!confirm(`Cancel ${rec.employeeName}'s ${(LEAVE_TYPES[rec.type] || 'leave').toLowerCase()} from ${rec.startDate}? The days go back to their balance.`)) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('leave').doc(id), { status: 'Cancelled', cancelledBy: loggedInUser, cancelledAt: timeNow() });
+    await commitOrQueue(batch, `Cancel leave for ${rec.employeeName}`);
+    loadLeave();
+  } catch (error) {
+    alert("Not cancelled: " + error.message);
+  }
+}
+
+function printLeave() {
+  const year = document.getElementById('leaveYear').value;
+  document.getElementById('leave-print-meta').textContent =
+    `${(currentTenant && currentTenant.businessName) || ''} · Leave ${year} · Branch: ${document.getElementById('activeBranch').value} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
 }

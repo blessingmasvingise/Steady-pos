@@ -701,6 +701,7 @@ dialog.sa-dialog { margin: auto; }
 
 @media print {
   body.printing-audit #payroll-print-area, body.printing-audit #payroll-print-area * { visibility: visible; }
+  body.printing-audit #leave-print-area, body.printing-audit #leave-print-area * { visibility: visible; }
   body.printing-audit #payroll-print-area { width: 100%; padding: 0; }
   body.printing-payslip * { visibility: hidden; }
   body.printing-payslip > *:not(#print-payslip) { display: none !important; }

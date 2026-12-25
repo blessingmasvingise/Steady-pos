@@ -75,7 +75,7 @@ service cloud.firestore {
       return name in ['branches', 'users', 'products', 'history',
                       'debtors', 'finance', 'transfers', 'settings',
                       'stockLog', 'creditors', 'quotes',
-                      'employees', 'payslips'];
+                      'employees', 'payslips', 'leave'];
     }
 
     // ---------- Client shop accounts ----------
