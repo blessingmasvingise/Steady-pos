@@ -1309,6 +1309,8 @@ function loadWhatsAppPanel() {
 }
 
 async function createWhatsAppCode() {
+  // A connected phone gets the shop's figures and can change stock: only the owner connects one
+  if (isTillDevice()) return alert("Phones can only be connected from the shop owner's device, signed in with the shop email, not from a till.");
   if (currentUserRole !== "Admin") return alert("Only an Admin can connect phones to the shop's reports.");
   if (!currentTenantId()) return alert("You must be signed in with the shop email, not just a PIN.");
   if (!navigator.onLine) return alert("Connecting a phone needs an internet connection.");
@@ -1558,6 +1560,7 @@ function applyUserRoles(user) {
   document.getElementById('posShiftReportsBtn').style.display = cashier ? 'none' : '';
   shiftStatus = null; // whose shift is open is checked again for this person
   if (cashier) stopWatchingShiftReports(); else watchShiftReports(); // closed-shift alerts are for managers
+  setTimeout(flushShiftNotify, 3000); // shift reports this device couldn't send to WhatsApp yet
   applyPlanToUI(); // and hide what the shop's plan doesn't include
   branchChanged(); 
 }
@@ -4734,7 +4737,8 @@ async function saveShift() {
     const batch = db.batch();
     let description = `Counted ${moneyText(usd.counted)}, expected ${moneyText(usd.expected)}: ${differenceText(usd.difference)}`;
     if (zig) description += `. Counted ${moneyText(zig.counted, 'ZiG ')}, expected ${moneyText(zig.expected, 'ZiG ')}: ${differenceText(zig.difference, 'ZiG ')}`;
-    batch.set(db.collection('finance').doc(), { ...common, type: 'Shift Close', amount: 0, description: description, shift: shift });
+    const closeRef = db.collection('finance').doc();
+    batch.set(closeRef, { ...common, type: 'Shift Close', amount: 0, description: description, shift: shift });
     // Saved at the same moment as the close, so the next shift starts from what was left
     if (usd.banked) batch.set(db.collection('finance').doc(), { ...common, type: 'Cash Banked', amount: usd.banked, tender: CASH_USD, description: 'Taken out at Close Shift' });
     if (zig && zig.banked) {
@@ -4749,6 +4753,7 @@ async function saveShift() {
       lastReport: { openedBy: shift.openedBy, openedAt: shift.openedAt, closedBy: loggedInUser, closedAt: when, usd: report(usd), zig: report(zig) }
     });
     const confirmed = await commitOrQueue(batch, "Close Shift");
+    queueShiftNotify(closeRef.id); // the report goes to the shop's WhatsApp phones
 
     closedShift = { ...shift, branch: branch, user: loggedInUser, date: new Date(), blind: currentUserRole === "Cashier" };
     showShiftResult(closedShift, confirmed);
@@ -4941,12 +4946,14 @@ async function saveOpenShift() {
 
     const when = timeNow();
     const batch = db.batch();
-    batch.set(db.collection('finance').doc(), {
+    const openRef = db.collection('finance').doc();
+    batch.set(openRef, {
       date: when, branch: branch, tenantId: currentTenantId(), user: loggedInUser,
       type: 'Shift Open', amount: 0, description: description, shift: { usd: usd, zig: zig }
     });
     batch.set(tillDoc(branch), { tenantId: currentTenantId(), branch: branch, openedAt: when, openedBy: loggedInUser, openUSD: usd.counted, openZiG: zig ? zig.counted : 0 }, { merge: true });
     await commitOrQueue(batch, "Open Shift");
+    queueShiftNotify(openRef.id); // the report goes to the shop's WhatsApp phones
 
     shiftStatus = { branch: branch, open: { at: new Date(), by: loggedInUser, usd: usd.counted, zig: zig ? zig.counted : 0 } };
     showShiftStatus();
@@ -4959,6 +4966,59 @@ async function saveOpenShift() {
     btn.textContent = "Open Shift";
   }
 }
+
+// --- Shift reports on WhatsApp ---
+// The server (netlify/functions/shift-notify.mjs) reads the saved record and sends it to the phones
+// linked under Admin Settings → WhatsApp, once. Made offline, the request waits on this device
+// until the record has uploaded.
+const SHIFT_NOTIFY_KEY = 'scShiftNotify';
+var shiftNotifyRunning = false;
+var shiftNotifyTimer = null;
+
+function readShiftNotify() {
+  try { return JSON.parse(localStorage.getItem(SHIFT_NOTIFY_KEY) || '[]'); } catch (e) { return []; }
+}
+
+function queueShiftNotify(entryId) {
+  const list = readShiftNotify();
+  list.push({ id: entryId, at: Date.now() });
+  try { localStorage.setItem(SHIFT_NOTIFY_KEY, JSON.stringify(list)); } catch (e) {}
+  flushShiftNotify();
+}
+
+async function flushShiftNotify() {
+  const user = firebase.auth().currentUser;
+  if (shiftNotifyRunning || !navigator.onLine || !user) return;
+  shiftNotifyRunning = true;
+  const keep = [];
+  try {
+    const token = await user.getIdToken();
+    for (const item of readShiftNotify()) {
+      if (Date.now() - item.at > 3 * 24 * 60 * 60 * 1000) continue; // too old to be news
+      try {
+        const res = await fetch('/api/shift-notify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ entryId: item.id })
+        });
+        // 404: not uploaded yet. 502 and the like: the server had trouble. Either way, try again later.
+        if (res.status === 404 || (res.status >= 500 && res.status !== 503)) keep.push(item);
+      } catch (e) {
+        keep.push(item);
+      }
+    }
+  } catch (e) {
+    console.warn('Could not send shift reports to WhatsApp yet:', e.message);
+    keep.push(...readShiftNotify());
+  } finally {
+    try { localStorage.setItem(SHIFT_NOTIFY_KEY, JSON.stringify(keep)); } catch (e) {}
+    shiftNotifyRunning = false;
+  }
+  clearTimeout(shiftNotifyTimer);
+  if (keep.length) shiftNotifyTimer = setTimeout(flushShiftNotify, 60 * 1000);
+}
+
+window.addEventListener('online', () => setTimeout(flushShiftNotify, 5000));
 
 // --- Telling the owner and managers when a shift closes ---
 // Each branch's till record carries the report of its last closed shift (saveShift). Owner, Admin

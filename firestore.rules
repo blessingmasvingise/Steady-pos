@@ -167,8 +167,10 @@ service cloud.firestore {
     // ---------- WhatsApp reports assistant ----------
     // A shop creates a short-lived code in the POS; the owner sends it to the assistant number,
     // and the assistant (on the server, which these rules don't apply to) links that phone.
+    // A linked phone gets the shop's figures and can change stock, so only the owner (signed in
+    // with the shop email, not a till) creates a code.
     match /waLinkCodes/{code} {
-      allow create: if ownsIncoming()
+      allow create: if ownsIncoming() && !isTill()
                     && request.resource.data.keys().hasOnly(['tenantId', 'expiresAt', 'createdAt', 'createdBy'])
                     && request.resource.data.expiresAt is timestamp
                     && request.resource.data.expiresAt <= request.time + duration.value(20, 'm');

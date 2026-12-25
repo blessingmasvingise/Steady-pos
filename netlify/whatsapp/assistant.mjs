@@ -25,12 +25,18 @@ export const MENU_ROWS = [
   { id: 'low_stock', title: 'Low stock', description: `Products with ${LOW_STOCK_LEVEL} or fewer left` },
   { id: 'debtors', title: 'Debtors', description: 'Who owes you money, overdue first' },
   { id: 'laybys', title: 'Laybys', description: 'Open laybys, overdue and ready to collect' },
+  { id: 'stock', title: 'Update stock', description: 'Add stock received, or correct a count' },
   { id: 'help', title: 'Help', description: 'How this assistant works' },
   { id: 'unlink', title: 'Disconnect this phone', description: "Stop getting this shop's reports on this phone" }
 ];
 
 // Typing the number of a menu row works too (the plain-text menu numbers them in this order)
-const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'help', '7': 'unlink' };
+const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'stock', '7': 'help', '8': 'unlink' };
+
+// Changing stock is a short conversation; an unfinished one is forgotten after this long
+const STOCK_STEP_MS = 15 * 60 * 1000;
+const MEASURED_UNITS = ['Kg', 'Litre', 'Metre']; // the same as the POS: these can have parts, others are whole numbers
+const MAX_MATCHES = 10;                          // WhatsApp lists hold at most 10 rows
 
 // Some services pass on a tapped row or button as its title, not its id
 function choiceFromText(text) {
@@ -50,13 +56,16 @@ export async function handleMessage(message, deps) {
   if (!from) return;
   const text = String(message.text || '').trim();
 
-  // A link code: "123456", "123 456" (as the POS shows it) or "LINK 123456"
-  const code = text.replace(/[\s-]+/g, '').match(/^(?:link)?(\d{6})$/i);
-  if (code && !message.choice) return linkPhone(from, code[1], deps);
-
   const linkSnap = await deps.db.collection('waLinks').doc(from).get();
-  if (!linkSnap.exists) return deps.send.text(from, notLinkedText());
-  const link = linkSnap.data();
+  const link = linkSnap.exists ? linkSnap.data() : null;
+  const stockStep = link ? activeStockStep(link, deps.now) : null;
+
+  // A link code: "123456", "123 456" (as the POS shows it) or "LINK 123456",
+  // unless this phone is in the middle of typing a stock quantity
+  const code = text.replace(/[\s-]+/g, '').match(/^(?:link)?(\d{6})$/i);
+  if (code && !message.choice && !stockStep) return linkPhone(from, code[1], deps);
+
+  if (!link) return deps.send.text(from, notLinkedText());
 
   const tenantSnap = await deps.db.collection('tenants').doc(link.tenantId).get();
   const tenant = tenantSnap.exists ? tenantSnap.data() : null;
@@ -72,6 +81,11 @@ export async function handleMessage(message, deps) {
   }
 
   const shop = { id: link.tenantId, name: tenant.businessName || 'your shop', symbol: await currencySymbol(deps.db, link.tenantId) };
+
+  // In the middle of changing stock, what they type belongs to that (unless they ask for the menu)
+  if (choice.startsWith('stk') || choice === 'stock') return stockChoice(from, choice, stockStep, shop, deps);
+  if (stockStep && !message.choice && !/^(menu|cancel|stop)$/i.test(text)) return stockText(from, text, stockStep, shop, deps);
+  if (stockStep) await setStockStep(from, null, deps);
 
   switch (choice) {
     case 'sales_today': return deps.send.text(from, await salesTodayReport(shop, deps));
@@ -249,6 +263,235 @@ async function accountsReport(shop, kind, { db, now, tz }) {
   return lines.join('\n');
 }
 
+// ---------- Changing stock ----------
+// Find the product → pick it → "Add received" or "Correct count" → type the number → confirm.
+// Saved like the POS's Restock and Edit Product: the stock history says it came from this phone,
+// and stock received is also recorded as a stock purchase at the product's cost price.
+function activeStockStep(link, now) {
+  const s = link && link.stockStep;
+  return s && now.getTime() - (Number(s.at) || 0) < STOCK_STEP_MS ? s : null;
+}
+
+function setStockStep(from, step, { db, now }) {
+  return db.collection('waLinks').doc(from).update({ stockStep: step ? { ...step, at: now.getTime() } : null });
+}
+
+function isMeasured(unit) {
+  return MEASURED_UNITS.includes(unit);
+}
+
+function qtyLabel(n, unit) {
+  return `${trimQty(Number(n) || 0)} ${unit || 'Pcs'}`;
+}
+
+async function shopProduct(db, shop, sku) {
+  if (!sku) return null;
+  const snap = await db.collection('products').doc(sku).get();
+  const p = snap.exists ? snap.data() : null;
+  return p && p.tenantId === shop.id ? { sku, ...p } : null;
+}
+
+const STOCK_ACTIONS = [
+  { id: 'add', title: 'Add received', words: ['1', 'add', 'add received', 'received', 'restock'] },
+  { id: 'set', title: 'Correct count', words: ['2', 'correct', 'correct count', 'set', 'count'] }
+];
+
+function askAction(from, product, deps) {
+  return deps.send.buttons(from,
+    `📦 *${product.name}* (${product.branch || '—'})\nIn stock now: *${qtyLabel(product.stock, product.unit)}*\n\nWhat do you want to do?`,
+    [...STOCK_ACTIONS.map(a => ({ id: `stk${a.id}:${product.sku}`, title: a.title })), { id: 'stkx', title: 'Cancel' }],
+    'Reply *1* to add stock you received, *2* to correct the count, or *cancel*.');
+}
+
+async function stockChoice(from, choice, step, shop, deps) {
+  if (choice === 'stock') {
+    await setStockStep(from, { step: 'search' }, deps);
+    return deps.send.text(from, `📦 *Update stock — ${shop.name}*\n\nSend the product's name (or part of it) or its barcode.\n\nSend *cancel* to stop.`);
+  }
+  if (choice === 'stkx') {
+    await setStockStep(from, null, deps);
+    return deps.send.text(from, 'Stock change cancelled. Nothing was changed.\n\nSend *menu* for more.');
+  }
+  if (choice === 'stkok') return saveStockChange(from, step, shop, deps);
+
+  const [kind, sku] = choice.split(':');
+  const product = await shopProduct(deps.db, shop, sku);
+  if (!product) return deps.send.text(from, "That product isn't in this shop any more. Send *menu* and pick *Update stock* to search again.");
+  if (kind === 'stk') { // picked from the list
+    await setStockStep(from, { step: 'action', sku }, deps);
+    return askAction(from, product, deps);
+  }
+  const action = kind === 'stkadd' ? 'add' : kind === 'stkset' ? 'set' : '';
+  if (!action) return sendMenu(from, shop, deps);
+  return askQuantity(from, product, action, deps);
+}
+
+async function askQuantity(from, product, action, deps) {
+  await setStockStep(from, { step: 'qty', sku: product.sku, action }, deps);
+  const whole = isMeasured(product.unit) ? '' : ', as a whole number';
+  return deps.send.text(from, action === 'add'
+    ? `How many *${product.unit || 'Pcs'}* of *${product.name}* did you receive${whole}?`
+    : `How many *${product.unit || 'Pcs'}* of *${product.name}* are there really${whole}? It has *${qtyLabel(product.stock, product.unit)}* in the system now.`);
+}
+
+async function stockText(from, text, step, shop, deps) {
+  const t = text.toLowerCase().replace(/\s+/g, ' ').trim();
+
+  if (step.step === 'search' || (step.step === 'pick' && !/^\d+$/.test(t))) return searchProducts(from, text, shop, deps);
+
+  if (step.step === 'pick') { // a number from the plain-text list
+    const sku = (step.matches || [])[Number(t) - 1];
+    if (!sku) return deps.send.text(from, `Reply with a number from the list, or type another name. Send *cancel* to stop.`);
+    return stockChoice(from, 'stk:' + sku, step, shop, deps);
+  }
+
+  const product = await shopProduct(deps.db, shop, step.sku);
+  if (!product) {
+    await setStockStep(from, null, deps);
+    return deps.send.text(from, "That product isn't in this shop any more. Send *menu* and pick *Update stock* to search again.");
+  }
+
+  if (step.step === 'action') {
+    const action = STOCK_ACTIONS.find(a => a.words.includes(t));
+    return action ? askQuantity(from, product, action.id, deps) : askAction(from, product, deps);
+  }
+
+  if (step.step === 'qty') {
+    const qty = Number(t.replace(/,/g, ''));
+    const whole = !isMeasured(product.unit);
+    if (!/^\d+(\.\d+)?$/.test(t.replace(/,/g, '')) || !isFinite(qty) || (whole && !Number.isInteger(qty))) {
+      return deps.send.text(from, `Send just the number${whole ? ', a whole number' : ''}, e.g. *12*. Send *cancel* to stop.`);
+    }
+    if (step.action === 'add' && qty <= 0) return deps.send.text(from, 'Send how many you received: more than 0. Send *cancel* to stop.');
+    const now = Number(product.stock) || 0;
+    const after = step.action === 'add' ? now + qty : qty;
+    if (after === now) {
+      await setStockStep(from, null, deps);
+      return deps.send.text(from, `*${product.name}* already has ${qtyLabel(now, product.unit)}. Nothing was changed.\n\nSend *menu* for more.`);
+    }
+    await setStockStep(from, { step: 'confirm', sku: product.sku, action: step.action, qty }, deps);
+    let summary = `*${product.name}* (${product.branch || '—'})\n${qtyLabel(now, product.unit)} → *${qtyLabel(after, product.unit)}*`;
+    if (step.action === 'add') {
+      const cost = Math.round(qty * (Number(product.costPrice) || 0) * 100) / 100;
+      if (cost > 0) summary += `\n\nIt will also be recorded as a stock purchase of ${moneyText(cost, shop.symbol)}, paid from the bank.`;
+    }
+    return deps.send.buttons(from, `${summary}\n\nSave this?`,
+      [{ id: 'stkok', title: 'Yes, save' }, { id: 'stkx', title: 'Cancel' }],
+      'Reply *yes* to save it, or *cancel*.');
+  }
+
+  if (step.step === 'confirm') {
+    if (['yes', 'y', '1', 'yes, save', 'save', 'ok'].includes(t)) return saveStockChange(from, step, shop, deps);
+    if (['no', 'n', '2', 'cancel'].includes(t)) return stockChoice(from, 'stkx', step, shop, deps);
+    return deps.send.text(from, 'Reply *yes* to save it, or *cancel*.');
+  }
+  return sendMenu(from, shop, deps);
+}
+
+async function searchProducts(from, text, shop, deps) {
+  const q = text.toLowerCase().trim();
+  if (q.length < 2) return deps.send.text(from, 'Send at least 2 letters of the product name, or its barcode.');
+  const snap = await deps.db.collection('products').where('tenantId', '==', shop.id).get();
+  const matches = snap.docs.map(d => ({ sku: d.id, ...d.data() }))
+    .filter(p => String(p.barcode || '').toLowerCase() === q || String(p.name || '').toLowerCase().includes(q))
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.branch).localeCompare(String(b.branch)));
+  if (!matches.length) {
+    await setStockStep(from, { step: 'search' }, deps);
+    return deps.send.text(from, `No product matches "${text}". Try another name, part of it, or the barcode. Send *cancel* to stop.`);
+  }
+  if (matches.length === 1) return stockChoice(from, 'stk:' + matches[0].sku, null, shop, deps);
+  const shown = matches.slice(0, MAX_MATCHES);
+  await setStockStep(from, { step: 'pick', matches: shown.map(p => p.sku) }, deps);
+  const more = matches.length > MAX_MATCHES ? `\n\nShowing ${MAX_MATCHES} of ${matches.length}: type more of the name to narrow it down.` : '';
+  return deps.send.list(from, `Found ${matches.length} product${matches.length === 1 ? '' : 's'} for "${text}". Tap *Products* and pick one.${more}`, 'Products',
+    shown.map(p => ({ id: 'stk:' + p.sku, title: String(p.name || 'Product').slice(0, 24),
+      description: `${p.branch || '—'} · ${qtyLabel(p.stock, p.unit)} in stock`.slice(0, 72) })));
+}
+
+async function saveStockChange(from, step, shop, deps) {
+  const { db, now } = deps;
+  if (!step || step.step !== 'confirm') return deps.send.text(from, 'That change has expired. Send *menu* and pick *Update stock* to start again.');
+  const ref = db.collection('products').doc(step.sku);
+  const result = await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    const p = snap.exists ? snap.data() : null;
+    if (!p || p.tenantId !== shop.id) return null;
+    const before = Number(p.stock) || 0;
+    // The count is checked again here: a sale made while they were typing still counts
+    const change = Math.round((step.action === 'add' ? step.qty : step.qty - before) * 1000) / 1000;
+    const user = `WhatsApp +${from}`;
+    if (change !== 0) {
+      tx.update(ref, { stock: Math.round((before + change) * 1000) / 1000 });
+      tx.set(db.collection('stockLog').doc(), {
+        date: now, type: step.action === 'add' ? 'Restock' : 'Correction', sku: step.sku, itemName: p.name,
+        change, branch: p.branch, tenantId: shop.id, user
+      });
+    }
+    const cost = step.action === 'add' ? Math.round(step.qty * (Number(p.costPrice) || 0) * 100) / 100 : 0;
+    if (cost > 0) {
+      tx.set(db.collection('finance').doc(), {
+        date: now, type: 'Inventory Purchase', amount: cost, paidFrom: 'Bank',
+        description: `Stock Purchase: ${step.qty}x ${p.name}`, branch: p.branch, tenantId: shop.id, user
+      });
+    }
+    tx.update(db.collection('waLinks').doc(from), { stockStep: null });
+    return { p, before, after: before + change };
+  });
+  if (!result) {
+    await setStockStep(from, null, deps);
+    return deps.send.text(from, "That product isn't in this shop any more, so nothing was changed.");
+  }
+  return deps.send.text(from, `✅ Saved. *${result.p.name}* (${result.p.branch || '—'}) now has *${qtyLabel(result.after, result.p.unit)}*.\n\nSend *menu* for more, or pick *Update stock* again.`);
+}
+
+// ---------- Shift reports (sent by netlify/functions/shift-notify.mjs) ----------
+function differenceText(difference, symbol) {
+  if (!difference) return 'Balanced ✅';
+  return `${difference > 0 ? 'Over' : 'Short'} by ${moneyText(Math.abs(difference), symbol)} ⚠️`;
+}
+
+// entry: a 'Shift Open' or 'Shift Close' record from `finance`
+export function shiftReportText(entry, shop, tz) {
+  const s = entry.shift || {};
+  const when = d => { const date = toDate(d); return date ? `${shortDate(date, tz)}, ${timeLabel(date, tz)}` : '—'; };
+  const money = (n, symbol) => moneyText(Number(n) || 0, symbol || shop.symbol);
+  const cash = (title, d, symbol, opening) => {
+    if (!d) return [];
+    const lines = [`*${title}*`];
+    if (opening && d.opening !== undefined) lines.push(`Opening cash: ${money(d.opening, symbol)}`);
+    lines.push(`Should have: ${money(d.expected, symbol)}`, `${opening ? 'Counted' : 'Declared'}: ${money(d.counted, symbol)}`, `Result: *${differenceText(d.difference, symbol || shop.symbol)}*`);
+    if (opening && d.banked) lines.push(`Taken out: ${money(d.banked, symbol)}`);
+    if (opening && d.left !== undefined) lines.push(`Left for next shift: ${money(d.left, symbol)}`);
+    return lines;
+  };
+
+  if (entry.type === 'Shift Open') {
+    return [
+      `🔓 *Shift opened — ${shop.name}*`,
+      `${entry.branch} · ${entry.user}`,
+      `_${when(entry.date)}_`,
+      '',
+      ...cash('Cash in the till', s.usd, null, false),
+      ...(s.zig ? ['', ...cash('ZiG cash', s.zig, 'ZiG ', false)] : []),
+      '',
+      'Send *menu* for more reports.'
+    ].join('\n');
+  }
+  const other = Object.entries(s.other || {}).filter(([, total]) => Number(total));
+  return [
+    `🧾 *Shift closed — ${shop.name}*`,
+    `${entry.branch}`,
+    `Opened: ${s.openedBy ? `${s.openedBy}, ` : ''}${when(s.openedAt || s.since)}`,
+    `Closed: ${entry.user}, ${when(entry.date)}`,
+    '',
+    ...cash('Cash', s.usd, null, true),
+    ...(s.zig ? ['', ...cash('ZiG cash', s.zig, 'ZiG ', true)] : []),
+    ...(other.length ? ['', '*Not in the till*', ...other.map(([tender, total]) => `${tender}: ${money(total)}`)] : []),
+    '',
+    'Send *menu* for more reports.'
+  ].join('\n');
+}
+
 // ---------- Texts ----------
 function notLinkedText() {
   return [
@@ -266,9 +509,13 @@ function helpText(shop) {
     `ℹ️ *How this works — ${shop.name}*`,
     '',
     'Send any message to get the menu, then tap *Reports* and pick one. You can also type a number:',
-    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys · 7 Disconnect',
+    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys · 6 Update stock · 8 Disconnect',
     '',
     'The figures come straight from Steady Core POS, the same as the dashboard. Sales made offline appear once the till uploads them.',
+    '',
+    '*Shift reports:* when a cashier opens or closes a shift, the report is sent here. WhatsApp only lets us send it if you have messaged this assistant in the last 24 hours, so send any message once a day to keep them coming.',
+    '',
+    '*Update stock:* add stock you received or correct a count. Every change is saved in the product\'s stock history with this phone\'s number.',
     '',
     'To stop getting reports on this phone, pick *Disconnect this phone* from the menu, or remove it in the POS under *Admin Settings → WhatsApp*.'
   ].join('\n');
@@ -287,7 +534,7 @@ function saleCost(sale) {
   return sale.cart.reduce((total, item) => total + (Number(item.cost) || 0) * (Number(item.quantity) || 1), 0);
 }
 
-async function currencySymbol(db, tenantId) {
+export async function currencySymbol(db, tenantId) {
   const snap = await db.collection('settings').doc('exchangeRates_' + tenantId).get();
   const symbol = snap.exists ? snap.data().symbol : '';
   return symbol && symbol !== 'undefined' ? symbol : '$';

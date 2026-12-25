@@ -27,9 +27,14 @@ export const config = { path: '/api/whatsapp' };
 const GRAPH = 'https://graph.facebook.com/v21.0';
 const SMSLOCALHOST = 'https://sms.localhost.co.zw/api/v1/whatsapp';
 
+// The service that carries the messages, chosen by the settings above (shift-notify.mjs uses it too)
+export function providerFor(env, fetchImpl = fetch) {
+  return env.SMSLOCALHOST_API_KEY ? smsLocalhost(env, fetchImpl) : meta(env, fetchImpl);
+}
+
 export default async (req, _context, { fetchImpl = fetch, db } = {}) => {
   const env = process.env;
-  const provider = env.SMSLOCALHOST_API_KEY ? smsLocalhost(env, fetchImpl) : meta(env, fetchImpl);
+  const provider = providerFor(env, fetchImpl);
 
   if (req.method === 'GET') return provider.verify ? provider.verify(new URL(req.url)) : new Response('OK', { status: 200 });
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
@@ -68,7 +73,8 @@ export function smsLocalhost(env, fetchImpl = fetch) {
       headers: { 'Content-Type': 'application/json', 'X-API-KEY': env.SMSLOCALHOST_API_KEY },
       body: JSON.stringify(payload)
     });
-    if (!res.ok) throw new Error(`SMS Localhost ${path} failed (${res.status}): ${await res.text()}`);
+    // 409 with "window":"closed": the person hasn't messaged the assistant in the last 24 hours
+    if (!res.ok) throw Object.assign(new Error(`SMS Localhost ${path} failed (${res.status}): ${await res.text()}`), { status: res.status });
   }
   const text = (to, body) => post('send-text', { to, body: body.slice(0, 4096) });
 
@@ -81,8 +87,9 @@ export function smsLocalhost(env, fetchImpl = fetch) {
       // If a menu can't be sent, the same choices go as plain text: typing the number works too
       list: (to, body, button, rows) => post('send-interactive', { to, interactive: listMessage(body, button, rows) })
         .catch(e => { console.error(e.message); return text(to, body + '\n\n' + numberedMenu(rows)); }),
-      buttons: (to, body, buttons) => post('send-interactive', { to, interactive: buttonMessage(body, buttons) })
-        .catch(e => { console.error(e.message); return text(to, body + '\n\nTo disconnect, reply *DISCONNECT*. To keep it, reply *menu*.'); })
+      // fallback: what to tell them to type instead, if the buttons can't be sent
+      buttons: (to, body, buttons, fallback) => post('send-interactive', { to, interactive: buttonMessage(body, buttons) })
+        .catch(e => { console.error(e.message); return text(to, body + '\n\n' + (fallback || 'To disconnect, reply *DISCONNECT*. To keep it, reply *menu*.')); })
     }
   };
 }
@@ -113,7 +120,7 @@ function meta(env, fetchImpl = fetch) {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.WA_TOKEN}` },
       body: JSON.stringify({ messaging_product: 'whatsapp', ...payload })
     });
-    if (!res.ok) throw new Error(`WhatsApp send failed (${res.status}): ${await res.text()}`);
+    if (!res.ok) throw Object.assign(new Error(`WhatsApp send failed (${res.status}): ${await res.text()}`), { status: res.status });
   }
   return {
     required: ['WA_TOKEN', 'WA_PHONE_NUMBER_ID', 'WA_APP_SECRET'],
