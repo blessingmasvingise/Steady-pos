@@ -298,7 +298,8 @@
               </svg>
               Steady Core PBC
             </h2>
-            <p style="margin-bottom: 35px; color: #94a3b8; font-size: 0.95rem; font-weight: 500; letter-spacing: 1px; text-transform: uppercase;">Steady Core POS Access</p>
+            <p style="margin-bottom: 10px; color: #94a3b8; font-size: 0.95rem; font-weight: 500; letter-spacing: 1px; text-transform: uppercase;">Steady Core POS Access</p>
+            <button type="button" class="support-link" onclick="openSupport()">🆘 Need help? Contact support</button>
 
             <!-- ==========================================
             1. REGISTRATION VIEW
@@ -451,6 +452,23 @@
       </form>
     </dialog>
 
+    <div id="supportModal" class="sale-modal support-modal" role="dialog" aria-modal="true" aria-labelledby="supportTitle" style="display: none;">
+      <div class="sale-modal-box form-modal-box">
+        <h2 id="supportTitle">🆘 Support</h2>
+        <p>Something not working, or a question about Steady Core POS? Contact:</p>
+        <p class="support-person" id="supportName"></p>
+        <div class="support-actions">
+          <a id="supportCall" class="btn-primary" href="#"></a>
+          <a id="supportWhatsApp" class="btn-primary support-wa" href="#" target="_blank" rel="noopener">💬 WhatsApp</a>
+          <a id="supportEmail" class="btn-primary support-mail" href="#"></a>
+        </div>
+        <p class="support-tip">Tell us your shop name, what you were doing and what went wrong. A photo of the screen helps.</p>
+        <div class="sale-modal-actions">
+          <button type="button" class="pos-back-btn" onclick="closeSupport()">Close</button>
+        </div>
+      </div>
+    </div>
+
     <nav class="sidebar" style="display: flex; flex-direction: column;">
       <h2 style="display: flex; align-items: center; gap: 8px;">
         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -468,11 +486,13 @@
 
       <div class="nav-item active" id="nav-dashboard" onclick="switchView('dashboard')">Dashboard</div>
       <div class="nav-item" id="nav-pos" onclick="switchView('pos')">🛒 Point of Sale</div>
+      <div class="nav-item" id="nav-quotes" onclick="switchView('quotes')">📝 Quotations</div>
       <div class="nav-item" id="nav-inventory" onclick="switchView('inventory')">Current Inventory</div>
       <div class="nav-item" id="nav-history" onclick="switchView('history')">Transaction History</div>
       <div class="nav-item" id="nav-insights" onclick="switchView('insights')">AI Insights</div>
       <div class="nav-item" id="nav-finance" onclick="switchView('finance')">Finance &amp; Till</div>
       <div class="nav-item" id="nav-shifts" onclick="switchView('shifts')">🧾 Shift Reports</div>
+      <div class="nav-item" id="nav-reports" onclick="switchView('reports')">📊 Reports</div>
       <div class="nav-item" id="nav-transfers" onclick="switchView('transfers')">Interbranch Transfers</div>
       <div class="nav-item" id="nav-laybys" onclick="switchView('laybys')">📦 Laybys</div>
       <div class="nav-item" id="nav-debtors" onclick="switchView('debtors')">🤝 Debtors</div>
@@ -480,6 +500,8 @@
       <div class="nav-item" id="nav-settings" onclick="switchView('settings')">⚙️ Admin Settings</div>
       <!-- Only shown to the Steady Core super admin emails, signed in with email (see refreshSuperAdminNav in app.js) -->
       <div class="nav-item" id="nav-superadmin" onclick="switchView('superadmin')" style="display: none; border: 1px solid var(--sc-cyan-bright);">🛡️ Super Admin</div>
+
+      <div class="nav-item" id="nav-support" onclick="openSupport()">🆘 Support</div>
 
       <div style="margin-top: auto; padding-top: 20px;">
         <button onclick="systemLogout()" style="width: 100%; padding: 12px; background: rgba(239, 68, 68, 0.1); color: #ef4444; border: 1px solid #ef4444; border-radius: 6px; cursor: pointer; font-weight: bold; transition: all 0.2s;">
@@ -699,6 +721,21 @@
         </div>
       </div>
 
+      <div id="quoteModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="quoteTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="quoteTitle">Save as quotation</h2>
+          <p>Total: <b id="quoteTotal"></b>. Nothing is taken out of stock.</p>
+          <div class="form-group"><label for="quoteCustomer">Customer name</label><input type="text" id="quoteCustomer" maxlength="80"></div>
+          <div class="form-group"><label for="quotePhone">Customer phone (optional)</label><input type="tel" id="quotePhone" maxlength="20"></div>
+          <div class="form-group"><label for="quoteDays">Prices held for how many days?</label><input type="number" id="quoteDays" min="1" max="365" step="1"></div>
+          <div class="form-group"><label for="quoteNotes">Notes on the quotation (optional)</label><textarea id="quoteNotes" rows="2" maxlength="500" placeholder="e.g. Delivery included. Installation quoted separately."></textarea></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeQuoteModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveQuoteBtn" onclick="saveQuotation()">Save &amp; Print</button>
+          </div>
+        </div>
+      </div>
+
       <div id="openShiftModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="openShiftTitle" style="display: none;">
         <div class="sale-modal-box form-modal-box">
           <h2 id="openShiftTitle">Open shift</h2>
@@ -747,6 +784,81 @@
             <thead></thead>
             <tbody id="shiftsTableBody"><tr><td class="inv-empty">Loading shifts...</td></tr></tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           QUOTATIONS: prices given before a sale (no stock moves). Saved from the till.
+           ========================================== -->
+      <div id="view-quotes" style="display: none;">
+        <div class="header">
+          <h1>📝 Quotations</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary" onclick="switchView('pos')">+ New quotation</button>
+            <button type="button" class="btn-primary" onclick="loadQuotes()" style="background-color: var(--sc-navy);">Refresh</button>
+          </div>
+        </div>
+        <p style="color: var(--text-muted); margin: -10px 0 15px;">To make a quotation, add the items to the cart at the till and press <b>Save as Quotation</b>. It doesn't take anything out of stock. When the customer comes back, press <b>Sell</b> to load it into the till at the quoted prices.</p>
+        <p id="quotesError" class="load-error" role="alert" style="display: none;"></p>
+        <div class="inv-totals">
+          <div><span>Open quotations</span><strong id="quotes-open">0</strong></div>
+          <div><span>Value of open quotations</span><strong id="quotes-open-value">0.00</strong></div>
+          <div><span>Turned into sales</span><strong id="quotes-sold">0</strong></div>
+        </div>
+        <div class="inv-filters">
+          <input type="text" id="quotesSearch" placeholder="Search customer, phone, item or number..." oninput="renderQuotes()">
+          <div class="hist-ranges" id="quoteFilters">
+            <button type="button" data-filter="open" aria-pressed="true" onclick="setQuoteFilter('open')">Open</button>
+            <button type="button" data-filter="sold" aria-pressed="false" onclick="setQuoteFilter('sold')">Sold</button>
+            <button type="button" data-filter="all" aria-pressed="false" onclick="setQuoteFilter('all')">All</button>
+          </div>
+        </div>
+        <div class="table-scroll-container">
+          <table class="audit-table inv-table">
+            <thead><tr><th class="inv-item">Quotation</th><th>Customer</th><th class="hist-items">Items</th><th class="inv-num">Total</th><th>Valid until</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+            <tbody id="quotesTableBody"><tr><td class="inv-empty" colspan="7">Loading quotations...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           REPORTS: for managers and admins (app.js → REPORTS)
+           ========================================== -->
+      <div id="view-reports" style="display: none;">
+        <div class="header no-print">
+          <h1>📊 Reports</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary" onclick="printReport()">🖨️ Print</button>
+            <button type="button" class="btn-primary" onclick="downloadReportCSV()" style="background-color: var(--sc-navy);">⬇ Download (Excel CSV)</button>
+          </div>
+        </div>
+        <div class="report-picker no-print" id="reportPicker">
+          <button type="button" data-report="sales" onclick="pickReport('sales')">Sales</button>
+          <button type="button" data-report="stock" onclick="pickReport('stock')">Stock</button>
+          <button type="button" data-report="pnl" onclick="pickReport('pnl')">Profit &amp; Loss</button>
+          <button type="button" data-report="balance" onclick="pickReport('balance')">Balance Sheet</button>
+          <button type="button" data-report="credits" onclick="pickReport('credits')">Credit Sales</button>
+          <button type="button" data-report="laybys" onclick="pickReport('laybys')">Laybys</button>
+          <button type="button" data-report="arrears" onclick="pickReport('arrears')">In Arrears</button>
+          <button type="button" data-report="branches" onclick="pickReport('branches')">Branch Comparison</button>
+        </div>
+        <div class="inv-filters no-print" id="repDates">
+          <div class="hist-ranges" id="repRanges">
+            <button type="button" data-range="0,0" onclick="setReportRange(0, 0)">Today</button>
+            <button type="button" data-range="6,0" onclick="setReportRange(6, 0)">Last 7 days</button>
+            <button type="button" data-range="29,0" onclick="setReportRange(29, 0)">Last 30 days</button>
+            <button type="button" onclick="setReportMonth()">This month</button>
+          </div>
+          <div class="hist-dates">
+            <label>From <input type="date" id="repStartDate" onchange="loadReport()"></label>
+            <label>Until <input type="date" id="repEndDate" onchange="loadReport()"></label>
+          </div>
+        </div>
+        <p class="no-print report-note" id="repAsAt" style="display: none;">This report shows things as they are right now.</p>
+        <p id="reportError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <div id="reports-print-area">
+          <p class="print-only" id="report-print-meta" style="margin-bottom: 15px; text-align: center; color: gray;"></p>
+          <div id="reportOutput"></div>
         </div>
       </div>
 
@@ -1262,6 +1374,7 @@
           <div class="cart-sidebar">
             <button type="button" class="pos-back-btn" onclick="showPOSProducts()">← Back to products</button>
             <h3>Current Sale</h3>
+            <p id="cartQuoteNote" class="cart-quote-note" style="display: none;">📝 From quotation <b id="cartQuoteNo"></b> <button type="button" onclick="detachQuote()" aria-label="Sell without the quotation">✕</button></p>
 
             <div class="cart-items-container" id="cartItemsList">
               <p style="color: var(--text-muted); text-align: center; margin-top: 20px;">Cart is empty</p>
@@ -1332,6 +1445,7 @@
             <button class="btn-primary btn-checkout" id="checkoutBtn" onclick="submitCheckout()" style="background-color: var(--sc-cyan);">
               Complete Sale
             </button>
+            <button type="button" class="btn-quote" id="quoteBtn" onclick="openQuoteModal()">📝 Save as Quotation</button>
           </div>
         </div>
       </div>
@@ -1853,6 +1967,27 @@
       }
     </script>
 
+    <!-- A4 quotation: filled in by printQuotation() and only visible when printing -->
+    <div id="print-quote">
+      <div class="quote-head">
+        <div><h1 id="quote-shop"></h1><p id="quote-branch"></p></div>
+        <div class="quote-title"><h2>QUOTATION</h2><p>No. <span id="quote-no"></span></p></div>
+      </div>
+      <table class="quote-meta">
+        <tr><td>For</td><td id="quote-customer"></td></tr>
+        <tr><td>Date</td><td id="quote-date"></td></tr>
+        <tr><td>Valid until</td><td id="quote-valid"></td></tr>
+        <tr><td>Prepared by</td><td id="quote-by"></td></tr>
+      </table>
+      <table class="quote-items">
+        <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit price</th><th class="num">Amount</th></tr></thead>
+        <tbody id="quote-items"></tbody>
+        <tfoot><tr><td colspan="3" class="num">TOTAL</td><td class="num" id="quote-total"></td></tr></tfoot>
+      </table>
+      <p id="quote-notes-row"><b>Notes:</b> <span id="quote-notes"></span></p>
+      <p class="quote-foot">This is a quotation, not a receipt or an invoice. Prices are held until the date above, as long as the items are in stock.<br>Powered by Steady Core POS</p>
+    </div>
+
     <!-- 80mm receipt: hidden on screen, filled in by prepareReceipt() and only visible when printing -->
     <div id="print-receipt">
       <div class="receipt-header">
@@ -1928,6 +2063,10 @@
         if (typeof cashierMayOpen === 'function' && !cashierMayOpen(viewName)) viewName = 'pos';
         document.getElementById('view-shifts').style.display = 'none';
         document.getElementById('nav-shifts').classList.remove('active');
+        ['quotes', 'reports'].forEach(v => {
+          document.getElementById('view-' + v).style.display = 'none';
+          document.getElementById('nav-' + v).classList.remove('active');
+        });
         document.getElementById('view-dashboard').style.display = 'none';
         document.getElementById('view-inventory').style.display = 'none';
         document.getElementById('view-pos').style.display = 'none';
@@ -1970,6 +2109,15 @@
           document.getElementById('view-shifts').style.display = 'block';
           document.getElementById('nav-shifts').classList.add('active');
           if(typeof setShiftsRange === 'function') setShiftsRange(6, 0);
+        } else if (viewName === 'quotes') {
+          document.getElementById('view-quotes').style.display = 'block';
+          document.getElementById('nav-quotes').classList.add('active');
+          if(typeof loadQuotes === 'function') loadQuotes();
+        } else if (viewName === 'reports') {
+          if (typeof canManageStock === 'function' && !canManageStock()) return switchView('pos');
+          document.getElementById('view-reports').style.display = 'block';
+          document.getElementById('nav-reports').classList.add('active');
+          if(typeof openReports === 'function') openReports();
         } else if (viewName === 'inventory') {
           document.getElementById('view-inventory').style.display = 'block';
           document.getElementById('nav-inventory').classList.add('active');

@@ -74,7 +74,7 @@ service cloud.firestore {
     function isShopCollection(name) {
       return name in ['branches', 'users', 'products', 'history',
                       'debtors', 'finance', 'transfers', 'settings',
-                      'stockLog', 'creditors'];
+                      'stockLog', 'creditors', 'quotes'];
     }
 
     // ---------- Client shop accounts ----------

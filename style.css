@@ -616,3 +616,67 @@ dialog.sa-dialog { margin: auto; }
 .shift-alert-actions { display: flex; gap: 10px; justify-content: flex-end; margin-bottom: 18px; }
 .shift-alert-actions button { padding: 8px 16px; border-radius: 6px; border: none; background: var(--sc-navy); color: white; font-weight: 700; cursor: pointer; }
 .shift-alert-actions button + button { background: #e2e8f0; color: var(--sc-navy); }
+
+/* ---------- Support ---------- */
+.support-link { display: inline-block; margin: 0 0 25px; padding: 6px 12px; background: transparent; border: 1px solid rgba(148, 163, 184, 0.5); border-radius: 20px; color: #cbd5e1; font-size: 0.85rem; cursor: pointer; }
+.support-link:hover { border-color: var(--sc-cyan-bright); color: white; }
+.support-person { font-size: 1.3rem; font-weight: 800; color: var(--sc-navy); margin: 10px 0; }
+.support-actions { display: flex; flex-direction: column; gap: 10px; margin: 15px 0; }
+.support-actions a { display: block; padding: 14px; border-radius: 8px; text-align: center; text-decoration: none; font-weight: 700; color: white; overflow-wrap: anywhere; }
+.support-actions .support-wa { background: #16a34a; }
+.support-actions .support-mail { background: var(--sc-navy); }
+.support-tip { font-size: 0.85rem; color: var(--text-muted); }
+
+/* ---------- Quotations ---------- */
+.btn-quote { width: 100%; margin-top: 10px; padding: 12px; background: white; color: var(--sc-navy); border: 2px solid var(--sc-navy); border-radius: 8px; font-weight: 700; font-size: 1rem; cursor: pointer; }
+.cart-quote-note { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; padding: 8px 10px; background: #e0f2fe; color: #075985; border-radius: 6px; font-size: 0.9rem; }
+.cart-quote-note button { margin-left: auto; background: transparent; border: none; color: #075985; font-size: 1rem; cursor: pointer; }
+.q-badge { display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: 700; }
+.q-open { background: #dbeafe; color: #1e40af; }
+.q-expired { background: #fef3c7; color: #92400e; }
+.q-sold { background: #d1fae5; color: #065f46; }
+.q-cancelled { background: #e2e8f0; color: #475569; }
+#print-quote { display: none; }
+
+/* ---------- Reports ---------- */
+.report-picker { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px; }
+.report-picker button { padding: 10px 14px; background: white; color: var(--text-main); border: 1px solid #cbd5e1; border-radius: 6px; font-weight: 700; cursor: pointer; }
+.report-picker button[aria-pressed="true"] { background: var(--sc-navy); color: white; border-color: var(--sc-navy); }
+.report-picker button.locked::after { content: ' 🔒'; }
+.report-cards { flex-wrap: wrap; }
+.report-cards > div { min-width: 160px; }
+.report-heading { margin: 25px 0 10px; color: var(--sc-navy); font-size: 1.05rem; }
+.report-table-wrap { max-height: none; }
+.report-statement { width: 100%; max-width: 720px; border-collapse: collapse; background: white; }
+.report-statement td { padding: 10px 12px; border-bottom: 1px solid #e2e8f0; }
+.report-statement .stmt-section td { background: #f1f5f9; font-weight: 800; color: var(--sc-navy); text-transform: uppercase; font-size: 0.8rem; letter-spacing: 0.5px; }
+.report-statement .stmt-total td, .report-statement .stmt-sub td { font-weight: 700; }
+.report-statement .stmt-grand td { font-weight: 900; font-size: 1.1rem; background: rgba(0, 136, 255, 0.06); border-top: 2px solid var(--sc-navy); }
+.report-statement .stmt-grand.money-out td { color: #b91c1c; }
+.report-total-row td { font-weight: 800; background: #f1f5f9; }
+.report-note { color: var(--text-muted); font-size: 0.85rem; margin: 12px 0; }
+
+@media print {
+  body.printing-audit #reports-print-area, body.printing-audit #reports-print-area * { visibility: visible; }
+  body.printing-audit #reports-print-area { width: 100%; padding: 0; }
+  body.printing-audit .report-cards { border: 1px solid #000; }
+  body.printing-audit .report-statement td { border: 1px solid #000; }
+
+  body.printing-quote * { visibility: hidden; }
+  body.printing-quote > *:not(#print-quote) { display: none !important; }
+  body.printing-quote #print-quote, body.printing-quote #print-quote * { visibility: visible; }
+  body.printing-quote #print-quote { display: block !important; color: #000; background: #fff; font-family: Arial, Helvetica, sans-serif; font-size: 12pt; padding: 10mm; }
+  #print-quote .quote-head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px; }
+  #print-quote h1 { margin: 0; font-size: 20pt; }
+  #print-quote h2 { margin: 0; font-size: 18pt; letter-spacing: 2px; }
+  #print-quote .quote-title { text-align: right; }
+  #print-quote p { margin: 4px 0; }
+  #print-quote .quote-meta td { padding: 2px 12px 2px 0; }
+  #print-quote .quote-meta td:first-child { font-weight: bold; }
+  #print-quote .quote-items { width: 100%; border-collapse: collapse; margin: 14px 0; }
+  #print-quote .quote-items th, #print-quote .quote-items td { border: 1px solid #000; padding: 6px 8px; text-align: left; }
+  #print-quote .quote-items th { background: #eee; }
+  #print-quote .quote-items .num { text-align: right; }
+  #print-quote .quote-items tfoot td { font-weight: bold; font-size: 13pt; }
+  #print-quote .quote-foot { margin-top: 30px; font-size: 9pt; color: #444; }
+}

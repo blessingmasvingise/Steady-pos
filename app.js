@@ -1551,10 +1551,10 @@ function applyUserRoles(user) {
     branchSelect.disabled = false;
     branchSelect.value = user.branch || "HQ";
   }
-  ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'transfers', 'creditors', 'settings'].forEach(view => {
+  ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'reports', 'transfers', 'creditors', 'settings'].forEach(view => {
     document.getElementById('nav-' + view).style.display = cashier ? 'none' : 'block';
   });
-  ['pos', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
+  ['pos', 'quotes', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
   if (user.role !== "Admin") document.getElementById('nav-settings').style.display = 'none';
   ['laybyTotals', 'creditTotals'].forEach(id => { document.getElementById(id).style.display = cashier ? 'none' : ''; });
   document.getElementById('posShiftReportsBtn').style.display = cashier ? 'none' : '';
@@ -1611,6 +1611,8 @@ function branchChanged() {
   else if (document.getElementById('view-laybys').style.display === 'block') loadAccounts('layby');
   else if (document.getElementById('view-creditors').style.display === 'block') loadCreditors();
   else if (document.getElementById('view-pnl') && document.getElementById('view-pnl').style.display === 'block') loadPnLData();
+  else if (document.getElementById('view-quotes').style.display === 'block') loadQuotes();
+  else if (document.getElementById('view-reports').style.display === 'block' && currentReport !== 'branches') loadReport();
 }
 
 // ==========================================
@@ -1852,7 +1854,7 @@ function canManageStock() {
 }
 
 // The only screens a cashier can open; switchView sends them to the till from anywhere else
-const CASHIER_VIEWS = ['pos', 'laybys', 'debtors'];
+const CASHIER_VIEWS = ['pos', 'quotes', 'laybys', 'debtors'];
 function cashierMayOpen(view) {
   return currentUserRole !== "Cashier" || CASHIER_VIEWS.includes(view);
 }
@@ -2878,6 +2880,7 @@ function updateCartUI() {
   let sym = (typeof globalBaseSymbol !== 'undefined' && globalBaseSymbol) ? globalBaseSymbol : '$';
   
   updatePOSSelection();
+  showCartQuoteNote();
   const cartSymbol = document.getElementById('cartCurrencySymbol');
   if(cartSymbol) cartSymbol.innerText = sym;
   if(!cartList) return;
@@ -3193,6 +3196,7 @@ async function submitCheckout() {
       });
     }
 
+    markQuoteSold(batch, activeBranch, receiptId, saleTime);
     const confirmedByServer = await commitOrQueue(batch, `Sale ${receiptId}`);
 
     prepareReceipt({ ...receiptDetails, branch: activeBranch, receiptId: receiptId, total: totalAmount, cart: currentCart, date: new Date(), cashier: loggedInUser });
@@ -3210,6 +3214,7 @@ async function submitCheckout() {
 
 function finishCheckoutUI() {
   currentCart = [];
+  activeQuote = null;
   if(document.getElementById('amountReceived')) document.getElementById('amountReceived').value = ''; 
   if(document.getElementById('customerName')) document.getElementById('customerName').value = '';
   if(document.getElementById('customerPhone')) document.getElementById('customerPhone').value = '';
@@ -6299,4 +6304,743 @@ async function saRejectClaim(id) {
   } catch (e) {
     alert("Could not save: " + e.message);
   }
+}
+
+// ==========================================
+// SUPPORT: who to contact when something is wrong (menu → Support, and the sign-in screen)
+// ==========================================
+const SUPPORT_NAME = "Blessing Masvingise";
+const SUPPORT_PHONE = "0776 001 822";
+const SUPPORT_PHONE_INTL = "263776001822";
+const SUPPORT_EMAIL = "blessingmasvingise22@gmail.com";
+
+function openSupport() {
+  const shop = (typeof currentTenant !== 'undefined' && currentTenant && currentTenant.businessName) || '';
+  const about = shop ? `Steady Core POS help: ${shop}` : 'Steady Core POS help';
+  document.getElementById('supportName').textContent = SUPPORT_NAME;
+  const call = document.getElementById('supportCall');
+  call.href = 'tel:+' + SUPPORT_PHONE_INTL;
+  call.textContent = '📞 Call ' + SUPPORT_PHONE;
+  document.getElementById('supportWhatsApp').href = `https://wa.me/${SUPPORT_PHONE_INTL}?text=${encodeURIComponent(about + '\n\n')}`;
+  const mail = document.getElementById('supportEmail');
+  mail.href = `mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(about)}`;
+  mail.textContent = '✉️ ' + SUPPORT_EMAIL;
+  document.getElementById('supportModal').style.display = 'flex';
+}
+
+function closeSupport() {
+  document.getElementById('supportModal').style.display = 'none';
+}
+
+// ==========================================
+// QUOTATIONS: prices given to a customer before they buy.
+// A quotation moves no stock and records no money. "Sell" loads it into the cart at the quoted
+// prices while it is still valid, and the sale marks it as sold.
+// ==========================================
+const QUOTE_DAYS = 14;        // how long a quotation's prices are held, unless changed when saving
+let quoteList = [];
+let quoteFilter = 'open';
+let quoteLoadId = 0;
+let activeQuote = null;       // the quotation loaded into the cart: { id, quoteNo, branch }
+
+function quoteDate(value) {
+  if (!value) return null;
+  return value.toDate ? value.toDate() : new Date(value);
+}
+
+// Open, Expired (still open but past its date), Sold or Cancelled
+function quoteState(q) {
+  if (q.status !== 'Open') return q.status || 'Open';
+  const until = quoteDate(q.validUntil);
+  return until && until.getTime() < Date.now() ? 'Expired' : 'Open';
+}
+
+function openQuoteModal() {
+  if (currentCart.length === 0) return alert("Add the items to the cart first, then save them as a quotation.");
+  const branch = document.getElementById('activeBranch').value;
+  if (branch === "HQ") return alert("Choose a branch first. Each quotation belongs to one branch.");
+  if (branch !== cartBranch) return alert(`These items were picked at ${cartBranch}. Switch back to that branch, or empty the cart.`);
+  document.getElementById('quoteCustomer').value = document.getElementById('customerName').value.trim();
+  document.getElementById('quotePhone').value = document.getElementById('customerPhone').value.trim();
+  document.getElementById('quoteDays').value = QUOTE_DAYS;
+  document.getElementById('quoteNotes').value = '';
+  document.getElementById('quoteTotal').textContent = moneyText(cartCashPrice());
+  document.getElementById('quoteModal').style.display = 'flex';
+  document.getElementById('quoteCustomer').focus();
+}
+
+function closeQuoteModal() {
+  document.getElementById('quoteModal').style.display = 'none';
+}
+
+async function saveQuotation() {
+  const branch = document.getElementById('activeBranch').value;
+  if (currentCart.length === 0 || branch !== cartBranch) return closeQuoteModal();
+  const customerName = document.getElementById('quoteCustomer').value.trim();
+  const customerPhone = document.getElementById('quotePhone').value.trim();
+  const notes = document.getElementById('quoteNotes').value.trim().slice(0, 500);
+  const days = Math.round(Number(document.getElementById('quoteDays').value));
+  if (!customerName) return alert("Enter the customer's name. It goes on the quotation.");
+  if (!(days >= 1 && days <= 365)) return alert("Enter how many days the prices are held: 1 to 365.");
+
+  const validUntil = new Date();
+  validUntil.setDate(validUntil.getDate() + days);
+  validUntil.setHours(23, 59, 59, 0);
+  const quoteNo = `QUO-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  // No cost prices: a quotation is for the customer to see
+  const items = currentCart.map(i => ({ sku: i.sku, name: i.name, unit: i.unit || 'Pcs', price: Number(i.price), quantity: i.quantity }));
+  const quote = {
+    quoteNo, branch, items,
+    total: cartCashPrice(),
+    customerName, customerPhone, notes,
+    validUntil: firebase.firestore.Timestamp.fromDate(validUntil),
+    status: 'Open',
+    createdBy: loggedInUser,
+    date: timeNow(),
+    tenantId: currentTenantId()
+  };
+
+  const btn = document.getElementById('saveQuoteBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('quotes').doc(quoteNo), quote);
+    await commitOrQueue(batch, `Quotation ${quoteNo}`);
+    closeQuoteModal();
+    printQuotation(Object.assign({}, quote, { date: new Date(), validUntil }));
+    finishCheckoutUI(); // the quotation is saved: the till is ready for the next customer
+  } catch (error) {
+    alert("Could not save the quotation: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function printQuotation(q) {
+  const sym = globalBaseSymbol || '$';
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  const date = quoteDate(q.date);
+  const until = quoteDate(q.validUntil);
+  set('quote-shop', (currentTenant && currentTenant.businessName) || 'Steady Core POS');
+  set('quote-branch', q.branch);
+  set('quote-no', q.quoteNo);
+  set('quote-date', date ? date.toLocaleDateString() : '');
+  set('quote-valid', until ? until.toLocaleDateString() : '');
+  set('quote-customer', [q.customerName, q.customerPhone].filter(Boolean).join(' · '));
+  set('quote-by', q.createdBy || '');
+  set('quote-total', sym + Number(q.total).toFixed(2));
+  set('quote-notes', q.notes || '');
+  document.getElementById('quote-notes-row').style.display = q.notes ? '' : 'none';
+  document.getElementById('quote-items').innerHTML = (q.items || []).map(i => `
+    <tr>
+      <td>${escapeHtml(i.name)}</td>
+      <td class="num">${escapeHtml(qtyText(i.quantity, i.unit))}</td>
+      <td class="num">${sym}${Number(i.price).toFixed(2)}</td>
+      <td class="num">${sym}${lineTotal(i).toFixed(2)}</td>
+    </tr>`).join('');
+  document.body.classList.add('printing-quote');
+  window.print();
+  document.body.classList.remove('printing-quote');
+}
+
+async function loadQuotes() {
+  const loadId = ++quoteLoadId;
+  showLoadError('quotesError', null);
+  const body = document.getElementById('quotesTableBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="7">Loading quotations...</td></tr>';
+  try {
+    const snap = await db.collection('quotes').where('tenantId', '==', currentTenantId()).get();
+    if (loadId !== quoteLoadId) return;
+    const branch = document.getElementById('activeBranch').value;
+    quoteList = snap.docs
+      .map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .filter(q => branch === 'HQ' || q.branch === branch)
+      .sort((a, b) => ((quoteDate(b.date) || 0) - (quoteDate(a.date) || 0)));
+    renderQuotes();
+  } catch (error) {
+    if (loadId !== quoteLoadId) return;
+    body.innerHTML = '<tr><td class="inv-empty" colspan="7">Nothing to show.</td></tr>';
+    showLoadError('quotesError', error);
+  }
+}
+
+function setQuoteFilter(filter) {
+  quoteFilter = filter;
+  document.querySelectorAll('#quoteFilters button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === filter)));
+  renderQuotes();
+}
+
+function renderQuotes() {
+  const isHQ = document.getElementById('activeBranch').value === 'HQ';
+  const search = document.getElementById('quotesSearch').value.trim().toLowerCase();
+  const open = quoteList.filter(q => quoteState(q) === 'Open');
+  document.getElementById('quotes-open').textContent = open.length;
+  document.getElementById('quotes-open-value').textContent = moneyText(open.reduce((s, q) => s + (Number(q.total) || 0), 0));
+  document.getElementById('quotes-sold').textContent = quoteList.filter(q => q.status === 'Sold').length;
+
+  const rows = quoteList
+    .filter(q => {
+      const state = quoteState(q);
+      if (quoteFilter === 'open') return state === 'Open';
+      if (quoteFilter === 'sold') return state === 'Sold';
+      return true;
+    })
+    .filter(q => !search || [q.quoteNo, q.customerName, q.customerPhone, q.createdBy, (q.items || []).map(i => i.name).join(' ')]
+      .some(text => String(text || '').toLowerCase().includes(search)));
+
+  const stateBadge = {
+    Open: '<span class="q-badge q-open">Open</span>',
+    Expired: '<span class="q-badge q-expired">Expired</span>',
+    Sold: '<span class="q-badge q-sold">Sold</span>',
+    Cancelled: '<span class="q-badge q-cancelled">Cancelled</span>'
+  };
+  const sym = globalBaseSymbol || '$';
+  document.getElementById('quotesTableBody').innerHTML = rows.map(q => {
+    const state = quoteState(q);
+    const id = escapeHtml(q.id);
+    const date = quoteDate(q.date);
+    const until = quoteDate(q.validUntil);
+    const canCancel = state === 'Open' || state === 'Expired';
+    const actions = [`<button type="button" onclick="reprintQuotation('${id}')">Print</button>`];
+    if (canCancel) actions.push(`<button type="button" onclick="sellQuotation('${id}')">Sell</button>`);
+    if (canCancel && (canManageStock() || q.createdBy === loggedInUser)) actions.push(`<button type="button" class="inv-delete" onclick="cancelQuotation('${id}')">Cancel</button>`);
+    return `<tr>
+      <td class="inv-item" data-label="Quotation"><strong>${escapeHtml(q.quoteNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(q.createdBy || '')}${isHQ ? ' · ' + escapeHtml(q.branch) : ''}</small></td>
+      <td data-label="Customer">${escapeHtml(q.customerName || '')}<small>${escapeHtml(q.customerPhone || '')}</small></td>
+      <td class="hist-items" data-label="Items">${escapeHtml(cartSummary(q.items || []))}</td>
+      <td class="inv-num" data-label="Total"><strong>${sym}${Number(q.total || 0).toFixed(2)}</strong></td>
+      <td data-label="Valid until">${until ? escapeHtml(until.toLocaleDateString()) : ''}</td>
+      <td data-label="Status">${stateBadge[state] || escapeHtml(state)}${q.receiptId ? `<small>${escapeHtml(q.receiptId)}</small>` : ''}</td>
+      <td class="inv-actions no-print" data-label="Actions">${actions.join(' ')}</td>
+    </tr>`;
+  }).join('') || `<tr><td class="inv-empty" colspan="7">${quoteList.length ? 'No quotations match.' : 'No quotations yet. Add items to the cart at the till and press "Save as Quotation".'}</td></tr>`;
+}
+
+function reprintQuotation(id) {
+  const q = quoteList.find(x => x.id === id);
+  if (q) printQuotation(q);
+}
+
+// Puts a quotation's items in the cart. Valid quotations keep their quoted prices; expired ones
+// use today's prices. Stock is checked again, because the quotation didn't hold any.
+async function sellQuotation(id) {
+  const q = quoteList.find(x => x.id === id);
+  if (!q) return;
+  const branch = document.getElementById('activeBranch').value;
+  if (branch !== q.branch) return alert(`This quotation is for ${q.branch}. Choose that branch first.`);
+  if (currentCart.length > 0 && !confirm("Replace the items in the cart with this quotation?")) return;
+  const expired = quoteState(q) === 'Expired';
+
+  try {
+    const snaps = await Promise.all((q.items || []).map(i => db.collection('products').doc(i.sku).get()));
+    const cart = [], problems = [];
+    (q.items || []).forEach((item, n) => {
+      const snap = snaps[n];
+      const p = snap.exists ? snap.data() : null;
+      if (!p || p.branch !== q.branch) { problems.push(`${item.name}: no longer in stock list`); return; }
+      const stock = cleanQty(p.stock);
+      const quantity = Math.min(Number(item.quantity), stock);
+      if (quantity <= 0) { problems.push(`${item.name}: out of stock`); return; }
+      if (quantity < Number(item.quantity)) problems.push(`${item.name}: only ${qtyText(stock, p.unit || item.unit)} in stock`);
+      cart.push({
+        sku: item.sku, name: p.name || item.name, unit: p.unit || item.unit || 'Pcs',
+        cost: Number(p.costPrice) || 0,
+        price: expired ? Number(p.price) : Number(item.price),
+        stock, quantity
+      });
+    });
+    if (cart.length === 0) return alert("None of this quotation's items can be sold now:\n\n" + problems.join('\n'));
+
+    switchView('pos');
+    currentCart = cart;
+    cartBranch = q.branch;
+    activeQuote = { id: q.id, quoteNo: q.quoteNo, branch: q.branch };
+    document.getElementById('customerName').value = q.customerName || '';
+    document.getElementById('customerPhone').value = q.customerPhone || '';
+    updateCartUI();
+    const notes = [];
+    if (expired) notes.push("This quotation has expired, so today's prices are used.");
+    if (problems.length) notes.push("Some items changed:\n" + problems.join('\n'));
+    if (notes.length) alert(notes.join('\n\n'));
+  } catch (error) {
+    alert("Could not load the quotation: " + error.message);
+  }
+}
+
+async function cancelQuotation(id) {
+  const q = quoteList.find(x => x.id === id);
+  if (!q || !confirm(`Cancel quotation ${q.quoteNo} for ${q.customerName || 'this customer'}?`)) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('quotes').doc(id), { status: 'Cancelled', cancelledBy: loggedInUser, cancelledAt: timeNow() });
+    await commitOrQueue(batch, `Cancel ${q.quoteNo}`);
+    loadQuotes();
+  } catch (error) {
+    alert("Could not cancel the quotation: " + error.message);
+  }
+}
+
+// Called by submitCheckout: the sale that came from a quotation marks it as sold
+function markQuoteSold(batch, branch, receiptId, saleTime) {
+  if (!activeQuote || activeQuote.branch !== branch) return;
+  batch.update(db.collection('quotes').doc(activeQuote.id), { status: 'Sold', receiptId, soldAt: saleTime, soldBy: loggedInUser });
+}
+
+function showCartQuoteNote() {
+  const note = document.getElementById('cartQuoteNote');
+  if (!note) return;
+  if (currentCart.length === 0) activeQuote = null;
+  note.style.display = activeQuote ? '' : 'none';
+  if (activeQuote) document.getElementById('cartQuoteNo').textContent = activeQuote.quoteNo;
+}
+
+function detachQuote() {
+  activeQuote = null;
+  showCartQuoteNote();
+}
+
+// ==========================================
+// REPORTS: sales, stock, profit & loss, balance sheet, credit, laybys, arrears and branches.
+// For managers and admins. Each report reads the same records as the screens it summarises.
+// ==========================================
+const REPORTS = {
+  sales:    { title: 'Sales report',            dated: true,  needs: null },
+  stock:    { title: 'Stock report',            dated: false, needs: null },
+  pnl:      { title: 'Profit & loss',           dated: true,  needs: 'finance' },
+  balance:  { title: 'Balance sheet',           dated: false, needs: 'finance' },
+  credits:  { title: 'Credit sales owed',       dated: false, needs: 'credit' },
+  laybys:   { title: 'Laybys',                  dated: false, needs: 'credit' },
+  arrears:  { title: 'Accounts in arrears',     dated: false, needs: 'credit' },
+  branches: { title: 'Branch comparison',       dated: true,  needs: 'finance' }
+};
+let currentReport = 'sales';
+let reportLoadId = 0;
+let reportTables = []; // what the CSV download saves: [{ title, head: [...], rows: [[...]] }]
+
+function reportAllowed(key) {
+  const needs = REPORTS[key].needs;
+  if (needs === 'finance') return planAllowsView('finance');
+  if (needs === 'credit') return planAllows('credit');
+  return true;
+}
+
+function openReports() {
+  document.querySelectorAll('#reportPicker button').forEach(b => {
+    b.classList.toggle('locked', !reportAllowed(b.dataset.report));
+  });
+  if (!document.getElementById('repStartDate').value) setDateRange('rep', 29, 0);
+  pickReport(reportAllowed(currentReport) ? currentReport : 'sales');
+}
+
+function pickReport(key) {
+  if (!reportAllowed(key)) {
+    offerUpgrade(REPORTS[key].needs === 'credit' ? 'debtors' : 'finance');
+    return;
+  }
+  currentReport = key;
+  document.querySelectorAll('#reportPicker button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.report === key)));
+  document.getElementById('repDates').style.display = REPORTS[key].dated ? '' : 'none';
+  document.getElementById('repAsAt').style.display = REPORTS[key].dated ? 'none' : '';
+  loadReport();
+}
+
+function setReportRange(daysBackStart, daysBackEnd) {
+  setDateRange('rep', daysBackStart, daysBackEnd);
+  loadReport();
+}
+
+function setReportMonth() {
+  const now = new Date();
+  document.getElementById('repStartDate').value = toDateInput(new Date(now.getFullYear(), now.getMonth(), 1));
+  document.getElementById('repEndDate').value = toDateInput(now);
+  loadReport();
+}
+
+function reportDates() {
+  const start = document.getElementById('repStartDate').value;
+  const end = document.getElementById('repEndDate').value;
+  const filters = [];
+  if (start) filters.push(['>=', new Date(start + 'T00:00:00')]);
+  if (end) filters.push(['<=', new Date(end + 'T23:59:59.999')]);
+  return { start, end, filters };
+}
+
+async function loadReport() {
+  if (!canManageStock()) return;
+  const loadId = ++reportLoadId;
+  const key = currentReport;
+  const out = document.getElementById('reportOutput');
+  showLoadError('reportError', null);
+  out.innerHTML = '<p class="inv-empty">Working out the report...</p>';
+  markDateRange('rep', 'repRanges');
+  reportTables = [];
+  try {
+    const branch = document.getElementById('activeBranch').value;
+    const html = await REPORT_BUILDERS[key](key === 'branches' ? 'HQ' : branch, reportDates());
+    if (loadId !== reportLoadId) return;
+    out.innerHTML = html;
+    const d = reportDates();
+    document.getElementById('report-print-meta').textContent = [
+      (currentTenant && currentTenant.businessName) || '',
+      REPORTS[key].title,
+      key === 'branches' ? 'All branches' : (branch === 'HQ' ? 'All branches' : 'Branch: ' + branch),
+      REPORTS[key].dated ? `${d.start || 'the beginning'} to ${d.end || 'now'}` : 'As at ' + new Date().toLocaleString(),
+      `Printed ${new Date().toLocaleString()} by ${loggedInUser}`
+    ].filter(Boolean).join(' · ');
+  } catch (error) {
+    if (loadId !== reportLoadId) return;
+    out.innerHTML = '';
+    showLoadError('reportError', error);
+  }
+}
+
+function printReport() {
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+// Every table in the report, one after another, for Excel or an accountant
+function downloadReportCSV() {
+  if (!reportTables.length) return alert("Open a report first.");
+  const cell = v => {
+    const s = String(v === null || v === undefined ? '' : v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const lines = [];
+  reportTables.forEach(t => {
+    lines.push(cell(t.title));
+    lines.push(t.head.map(cell).join(','));
+    t.rows.forEach(r => lines.push(r.map(cell).join(',')));
+    lines.push('');
+  });
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${currentReport}-report-${toDateInput(new Date())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// ---------- Building blocks ----------
+const rMoney = n => moneyText(roundMoney(Number(n) || 0));
+const rNum = n => roundMoney(Number(n) || 0).toFixed(2);
+
+function rCards(cards) {
+  return `<div class="inv-totals report-cards">${cards.map(([label, value, cls]) =>
+    `<div><span>${escapeHtml(label)}</span><strong class="${cls || ''}">${escapeHtml(value)}</strong></div>`).join('')}</div>`;
+}
+
+// columns: [{ head, num }]; rows: [{ cells: [html...], csv: [plain...], cls }]
+function rTable(title, columns, rows, opts = {}) {
+  reportTables.push({ title, head: columns.map(c => c.head), rows: rows.map(r => r.csv) });
+  const head = `<tr>${columns.map(c => `<th class="${c.num ? 'inv-num' : ''}">${escapeHtml(c.head)}</th>`).join('')}</tr>`;
+  const body = rows.map(r => `<tr class="${r.cls || ''}">${r.cells.map((cell, n) =>
+    `<td class="${columns[n].num ? 'inv-num' : ''}" data-label="${escapeHtml(columns[n].head)}">${cell}</td>`).join('')}</tr>`).join('')
+    || `<tr><td class="inv-empty" colspan="${columns.length}">${escapeHtml(opts.empty || 'Nothing to show.')}</td></tr>`;
+  return `<h3 class="report-heading">${escapeHtml(title)}</h3>
+    <div class="table-scroll-container report-table-wrap"><table class="audit-table inv-table report-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
+
+// A two-column statement (profit & loss, balance sheet): [label, amount, { cls, indent, csvLabel }]
+function rStatement(title, lines) {
+  reportTables.push({ title, head: ['Line', 'Amount'], rows: lines.filter(l => l[1] !== null).map(l => [l[0], rNum(l[1])]) });
+  return `<h3 class="report-heading">${escapeHtml(title)}</h3><table class="audit-table report-statement"><tbody>${lines.map(([label, amount, o = {}]) =>
+    amount === null
+      ? `<tr class="stmt-section"><td colspan="2">${escapeHtml(label)}</td></tr>`
+      : `<tr class="${o.cls || ''}"><td style="padding-left: ${o.indent ? 32 : 12}px">${escapeHtml(label)}</td><td class="inv-num">${rMoney(amount)}</td></tr>`
+  ).join('')}</tbody></table>`;
+}
+
+function rNote(text) {
+  return `<p class="report-note">${escapeHtml(text)}</p>`;
+}
+
+// ---------- Loading the records ----------
+async function reportSales(branch, filters) {
+  let q = db.collection('history').where('tenantId', '==', currentTenantId()).orderBy('date', 'desc');
+  filters.forEach(([comparison, date]) => { q = q.where('date', comparison, date); });
+  const sales = [];
+  (await q.get()).forEach(doc => {
+    const s = doc.data({ serverTimestamps: 'estimate' });
+    if (s.voided || (branch !== 'HQ' && s.branch !== branch)) return;
+    sales.push(s);
+  });
+  return sales;
+}
+
+function saleCost(s) {
+  return (s.cart || []).reduce((sum, i) => sum + (Number(i.cost) || 0) * (Number(i.quantity) || 0), 0);
+}
+
+async function reportProducts(branch) {
+  let q = db.collection('products').where('tenantId', '==', currentTenantId());
+  if (branch !== 'HQ') q = q.where('branch', '==', branch);
+  return (await q.get()).docs.map(doc => Object.assign({ sku: doc.id }, doc.data()));
+}
+
+async function reportAccounts(branch) {
+  const snap = await db.collection('debtors').where('tenantId', '==', currentTenantId()).where('status', 'in', ACCOUNT_OPEN).get();
+  return snap.docs.map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+    .filter(d => branch === 'HQ' || d.branch === branch);
+}
+
+async function reportBills(branch) {
+  const snap = await db.collection('creditors').where('tenantId', '==', currentTenantId()).where('status', '==', 'Active').get();
+  return snap.docs.map(doc => doc.data()).filter(b => branch === 'HQ' || b.branch === branch);
+}
+
+// Expenses count against profit; stock purchases don't (their cost is counted when sold)
+const isExpense = e => e.type === 'Expense' && !e.voided && !isBranchTransfer(e);
+// Money in typed by hand (not from a sale or an account payment)
+const isOtherIncome = e => e.type === 'Income' && e.manual === true && !e.voided;
+
+function daysLate(d) {
+  const due = accountDate(d.dueDate);
+  return due ? Math.floor((Date.now() - due.getTime()) / 86400000) : 0;
+}
+
+// ---------- The reports ----------
+const REPORT_BUILDERS = {
+  async sales(branch, { filters }) {
+    const sales = await reportSales(branch, filters);
+    const total = sales.reduce((s, x) => s + (Number(x.totalAmount) || 0), 0);
+    const cost = sales.reduce((s, x) => s + saleCost(x), 0);
+    const group = (keyOf) => {
+      const m = {};
+      sales.forEach(s => { const k = keyOf(s) || 'Unknown'; m[k] = m[k] || { n: 0, total: 0 }; m[k].n++; m[k].total += Number(s.totalAmount) || 0; });
+      return Object.entries(m).sort((a, b) => b[1].total - a[1].total);
+    };
+    const groupRows = list => list.map(([k, v]) => ({ cells: [escapeHtml(k), String(v.n), rMoney(v.total)], csv: [k, v.n, rNum(v.total)] }));
+    const cols3 = first => [{ head: first }, { head: 'Receipts', num: true }, { head: 'Total', num: true }];
+
+    const byDay = {};
+    sales.forEach(s => {
+      const d = s.date && s.date.toDate ? toDateInput(s.date.toDate()) : 'Unknown';
+      byDay[d] = byDay[d] || { n: 0, total: 0 }; byDay[d].n++; byDay[d].total += Number(s.totalAmount) || 0;
+    });
+    const products = {};
+    sales.forEach(s => (s.cart || []).forEach(i => {
+      const p = products[i.name] = products[i.name] || { qty: 0, unit: i.unit, revenue: 0, profit: 0 };
+      p.qty += Number(i.quantity) || 0;
+      p.revenue += lineTotal(i);
+      p.profit += lineTotal(i) - (Number(i.cost) || 0) * (Number(i.quantity) || 0);
+    }));
+    const top = Object.entries(products).sort((a, b) => b[1].revenue - a[1].revenue);
+
+    return rCards([
+      ['Total sales', rMoney(total)],
+      ['Receipts', String(sales.length)],
+      ['Average sale', rMoney(sales.length ? total / sales.length : 0)],
+      ['Gross profit', rMoney(total - cost), total - cost < 0 ? 'money-out' : '']
+    ]) +
+      rTable('By payment type', cols3('Payment type'), groupRows(group(s => s.paymentType || s.tender))) +
+      rTable('By cashier', cols3('Sold by'), groupRows(group(s => s.processedBy))) +
+      rTable('By day', cols3('Day'), Object.entries(byDay).sort().reverse().map(([k, v]) => ({ cells: [escapeHtml(k), String(v.n), rMoney(v.total)], csv: [k, v.n, rNum(v.total)] }))) +
+      rTable('Products sold (best first)', [{ head: 'Item' }, { head: 'Quantity', num: true }, { head: 'Sales', num: true }, { head: 'Profit', num: true }],
+        top.map(([name, p]) => ({
+          cells: [escapeHtml(name), escapeHtml(qtyText(cleanQty(p.qty), p.unit)), rMoney(p.revenue), `<span class="${p.profit < 0 ? 'money-out' : ''}">${rMoney(p.profit)}</span>`],
+          csv: [name, cleanQty(p.qty), rNum(p.revenue), rNum(p.profit)]
+        })), { empty: 'No sales for these dates.' });
+  },
+
+  async stock(branch) {
+    const items = (await reportProducts(branch)).map(p => ({
+      name: p.name || 'Unknown item', category: p.category || 'General', branch: p.branch || '', unit: p.unit || 'Pcs',
+      stock: cleanQty(p.stock), cost: Number(p.costPrice) || 0, price: Number(p.price) || 0
+    })).sort((a, b) => a.name.localeCompare(b.name));
+    const atCost = items.reduce((s, i) => s + i.cost * i.stock, 0);
+    const atPrice = items.reduce((s, i) => s + i.price * i.stock, 0);
+    const low = items.filter(i => i.stock > 0 && i.stock <= LOW_STOCK_LEVEL).length;
+    const out = items.filter(i => i.stock <= 0).length;
+    const cols = [{ head: 'Item' }, { head: 'Category' }];
+    if (branch === 'HQ') cols.push({ head: 'Branch' });
+    cols.push({ head: 'In stock', num: true }, { head: 'Cost', num: true }, { head: 'Price', num: true }, { head: 'Value at cost', num: true }, { head: 'Value at price', num: true });
+    return rCards([
+      ['Products', String(items.length)],
+      ['Stock value at cost', rMoney(atCost)],
+      ['Stock value at selling price', rMoney(atPrice)],
+      ['Low stock / out of stock', `${low} / ${out}`, low + out ? 'money-out' : '']
+    ]) + rTable('Stock on hand', cols, items.map(i => {
+      const flag = i.stock <= 0 ? ' money-out' : i.stock <= LOW_STOCK_LEVEL ? ' low' : '';
+      const cells = [escapeHtml(i.name), escapeHtml(i.category)];
+      const csv = [i.name, i.category];
+      if (branch === 'HQ') { cells.push(escapeHtml(i.branch)); csv.push(i.branch); }
+      cells.push(`<span class="stock-badge${flag}">${escapeHtml(qtyText(i.stock, i.unit))}</span>`, rMoney(i.cost), rMoney(i.price), rMoney(i.cost * i.stock), rMoney(i.price * i.stock));
+      csv.push(i.stock, rNum(i.cost), rNum(i.price), rNum(i.cost * i.stock), rNum(i.price * i.stock));
+      return { cells, csv };
+    }), { empty: 'No products yet.' }) + rNote(`Low stock means ${LOW_STOCK_LEVEL} or fewer left.`);
+  },
+
+  async pnl(branch, { filters }) {
+    const [sales, entries] = await Promise.all([reportSales(branch, filters), fetchFinance(branch, filters)]);
+    const revenue = sales.reduce((s, x) => s + (Number(x.totalAmount) || 0), 0);
+    const cogs = sales.reduce((s, x) => s + saleCost(x), 0);
+    const other = entries.filter(isOtherIncome).reduce((s, e) => s + Number(e.amount), 0);
+    const expenses = entries.filter(isExpense);
+    const expenseTotal = expenses.reduce((s, e) => s + Number(e.amount), 0);
+    const withdrawals = entries.filter(e => e.type === 'Owner Withdrawal' && !e.voided).reduce((s, e) => s + Number(e.amount), 0);
+    const byWhat = {};
+    expenses.forEach(e => { const k = (e.description || 'Other').trim(); byWhat[k] = (byWhat[k] || 0) + Number(e.amount); });
+    const gross = revenue - cogs;
+    const net = gross + other - expenseTotal;
+    const lines = [
+      ['Income', null],
+      ['Sales', revenue, { indent: true }],
+      ['Less: cost of the goods sold', -cogs, { indent: true }],
+      ['Gross profit', gross, { cls: 'stmt-total' }],
+      ['Other income (entered in Finance)', other, { indent: true }],
+      ['Expenses', null]
+    ];
+    Object.entries(byWhat).sort((a, b) => b[1] - a[1]).forEach(([k, v]) => lines.push([k, -v, { indent: true }]));
+    lines.push(['Total expenses', -expenseTotal, { cls: 'stmt-sub' }]);
+    lines.push([net >= 0 ? 'NET PROFIT' : 'NET LOSS', net, { cls: 'stmt-grand' + (net < 0 ? ' money-out' : '') }]);
+    return rCards([
+      ['Sales', rMoney(revenue)],
+      ['Gross profit', rMoney(gross)],
+      ['Expenses', rMoney(expenseTotal)],
+      ['Net profit', rMoney(net), net < 0 ? 'money-out' : '']
+    ]) + rStatement('Profit & loss statement', lines) +
+      rNote(`Owner withdrawals in this period: ${rMoney(withdrawals)}. They are not an expense, so they are not taken off the profit. Stock bought is counted when it is sold, as "cost of the goods sold".`);
+  },
+
+  async balance(branch) {
+    const [entries, products, accounts, bills] = await Promise.all([
+      fetchFinance(branch, []), reportProducts(branch), reportAccounts(branch), reportBills(branch)
+    ]);
+    // Cash and bank: everything recorded in and out, by where the money is
+    const TAKEN = 'Taken out of the till (bank / safe / owner)';
+    const money = {};
+    const add = (k, v) => { money[k] = (money[k] || 0) + v; };
+    entries.forEach(e => {
+      if (e.voided || isShiftRecord(e)) return;
+      if (e.type === 'Cash Banked') { add(tenderLabel(entryTender(e)), -Number(e.amount)); add(TAKEN, Number(e.amount)); return; }
+      add(tenderLabel(entryTender(e)), signedAmount(e));
+    });
+    const cashLines = Object.entries(money).filter(([, v]) => Math.abs(v) >= 0.005).sort((a, b) => b[1] - a[1]);
+    const cashTotal = cashLines.reduce((s, [, v]) => s + v, 0);
+    const stock = products.reduce((s, p) => s + (Number(p.costPrice) || 0) * cleanQty(p.stock), 0);
+    const owing = kind => accounts.filter(d => accountKind(d) === kind && accountState(d) === 'Active').reduce((s, d) => s + (Number(d.balance) || 0), 0);
+    const credit = owing('credit'), layby = owing('layby');
+    const suppliers = bills.reduce((s, b) => s + (Number(b.balance) || 0), 0);
+    const assets = cashTotal + stock + credit + layby;
+    const worth = assets - suppliers;
+
+    const lines = [['What the business has', null]];
+    cashLines.forEach(([k, v]) => lines.push([k, v, { indent: true }]));
+    lines.push(['Stock (at cost)', stock, { indent: true }]);
+    lines.push(['Customers owe: credit sales', credit, { indent: true }]);
+    lines.push(['Customers owe: laybys', layby, { indent: true }]);
+    lines.push(['Total assets', assets, { cls: 'stmt-total' }]);
+    lines.push(['What the business owes', null]);
+    lines.push(['Suppliers (unpaid bills)', suppliers, { indent: true }]);
+    lines.push(['Total liabilities', suppliers, { cls: 'stmt-sub' }]);
+    lines.push(["OWNER'S EQUITY (what the business is worth)", worth, { cls: 'stmt-grand' + (worth < 0 ? ' money-out' : '') }]);
+    return rCards([
+      ['Total assets', rMoney(assets)],
+      ['Total liabilities', rMoney(suppliers)],
+      ["Owner's equity", rMoney(worth), worth < 0 ? 'money-out' : '']
+    ]) + rStatement('Balance sheet', lines) +
+      rNote("Worked out from what is recorded in Steady Core: cash and bank from every entry in Finance & Till, stock at cost price, and the balances still owed. Equipment, buildings, loans and anything not recorded here are not included.");
+  },
+
+  async credits(branch) {
+    return accountReport(branch, 'credit');
+  },
+
+  async laybys(branch) {
+    return accountReport(branch, 'layby');
+  },
+
+  async arrears(branch) {
+    const late = (await reportAccounts(branch)).filter(isAccountOverdue).sort((a, b) => daysLate(b) - daysLate(a));
+    const buckets = [['1–30 days', 1, 30], ['31–60 days', 31, 60], ['61–90 days', 61, 90], ['Over 90 days', 91, Infinity]];
+    const sumOf = list => list.reduce((s, d) => s + (Number(d.balance) || 0), 0);
+    const isHQ = branch === 'HQ';
+    const cols = [{ head: 'Customer' }, { head: 'Phone' }, { head: 'Type' }];
+    if (isHQ) cols.push({ head: 'Branch' });
+    cols.push({ head: 'Balance', num: true }, { head: 'Was due' }, { head: 'Days late', num: true });
+    return rCards([['Total in arrears', rMoney(sumOf(late)), late.length ? 'money-out' : ''], ['Accounts', String(late.length)]]
+      .concat(buckets.map(([label, lo, hi]) => {
+        const inBucket = late.filter(d => daysLate(d) >= lo && daysLate(d) <= hi);
+        return [label, `${inBucket.length} · ${rMoney(sumOf(inBucket))}`];
+      }))) +
+      rTable('Overdue accounts (longest overdue first)', cols, late.map(d => {
+        const type = accountKind(d) === 'layby' ? 'Layby' : 'Credit sale';
+        const cells = [escapeHtml(d.name), escapeHtml(d.phone), type];
+        const csv = [d.name, d.phone, type];
+        if (isHQ) { cells.push(escapeHtml(d.branch)); csv.push(d.branch); }
+        cells.push(`<strong class="money-out">${rMoney(d.balance)}</strong>`, escapeHtml(shortDate(d.dueDate)), String(daysLate(d)));
+        csv.push(rNum(d.balance), shortDate(d.dueDate), daysLate(d));
+        return { cells, csv };
+      }), { empty: 'No accounts are overdue. 👍' });
+  },
+
+  async branches(_branch, { filters }) {
+    const [sales, entries, products, accounts] = await Promise.all([
+      reportSales('HQ', filters), fetchFinance('HQ', filters), reportProducts('HQ'),
+      planAllows('credit') ? reportAccounts('HQ') : Promise.resolve([])
+    ]);
+    const names = new Set(allBranches.filter(b => b !== 'HQ'));
+    [sales, entries, products, accounts].forEach(list => list.forEach(x => { if (x.branch && x.branch !== 'HQ') names.add(x.branch); }));
+    const rows = [...names].map(name => {
+      const s = sales.filter(x => x.branch === name);
+      const total = s.reduce((t, x) => t + (Number(x.totalAmount) || 0), 0);
+      const gross = total - s.reduce((t, x) => t + saleCost(x), 0);
+      const e = entries.filter(x => x.branch === name);
+      const exp = e.filter(isExpense).reduce((t, x) => t + Number(x.amount), 0);
+      const other = e.filter(isOtherIncome).reduce((t, x) => t + Number(x.amount), 0);
+      const stock = products.filter(p => p.branch === name).reduce((t, p) => t + (Number(p.costPrice) || 0) * cleanQty(p.stock), 0);
+      const owed = accounts.filter(d => d.branch === name && accountState(d) === 'Active').reduce((t, d) => t + (Number(d.balance) || 0), 0);
+      return { name, receipts: s.length, total, avg: s.length ? total / s.length : 0, gross, exp, net: gross + other - exp, stock, owed };
+    }).sort((a, b) => b.total - a.total);
+    const sum = k => rows.reduce((t, r) => t + r[k], 0);
+    const best = rows.length && rows[0].total > 0 ? rows[0].name : '';
+    const totalsRow = { name: 'All branches', receipts: sum('receipts'), total: sum('total'), avg: sum('receipts') ? sum('total') / sum('receipts') : 0, gross: sum('gross'), exp: sum('exp'), net: sum('net'), stock: sum('stock'), owed: sum('owed') };
+    const cols = [{ head: 'Branch' }, { head: 'Receipts', num: true }, { head: 'Sales', num: true }, { head: 'Average sale', num: true }, { head: 'Gross profit', num: true }, { head: 'Expenses', num: true }, { head: 'Net profit', num: true }, { head: 'Stock at cost', num: true }, { head: 'Customers owe', num: true }];
+    const row = (r, cls) => ({
+      cls,
+      cells: [escapeHtml(r.name) + (r.name === best ? ' 🏆' : ''), String(r.receipts), rMoney(r.total), rMoney(r.avg), rMoney(r.gross), rMoney(r.exp),
+        `<span class="${r.net < 0 ? 'money-out' : ''}">${rMoney(r.net)}</span>`, rMoney(r.stock), rMoney(r.owed)],
+      csv: [r.name, r.receipts, rNum(r.total), rNum(r.avg), rNum(r.gross), rNum(r.exp), rNum(r.net), rNum(r.stock), rNum(r.owed)]
+    });
+    return rCards([
+      ['Branches', String(rows.length)],
+      ['Total sales', rMoney(totalsRow.total)],
+      ['Best seller', best || '-'],
+      ['Net profit, all branches', rMoney(totalsRow.net), totalsRow.net < 0 ? 'money-out' : '']
+    ]) + rTable('Branches side by side', cols, rows.map(r => row(r)).concat(rows.length > 1 ? [row(totalsRow, 'report-total-row')] : []), { empty: 'No branches yet.' }) +
+      rNote('Sales, profit and expenses are for the dates chosen. Stock and what customers owe are as they are now.');
+  }
+};
+
+async function accountReport(branch, kind) {
+  const all = (await reportAccounts(branch)).filter(d => accountKind(d) === kind);
+  const open = all.filter(d => accountState(d) === 'Active').sort((a, b) => (isAccountOverdue(b) - isAccountOverdue(a)) || ((accountDate(a.dueDate) || 0) - (accountDate(b.dueDate) || 0)));
+  const sumOf = (list, k) => list.reduce((s, d) => s + (Number(d[k]) || 0), 0);
+  const late = open.filter(isAccountOverdue);
+  const ready = all.filter(d => accountState(d) === 'Paid');
+  const isHQ = branch === 'HQ';
+  const cols = [{ head: 'Customer' }, { head: 'Phone' }];
+  if (isHQ) cols.push({ head: 'Branch' });
+  cols.push({ head: kind === 'layby' ? 'Items' : 'Bought' }, { head: 'Total', num: true }, { head: 'Paid', num: true }, { head: 'Balance', num: true }, { head: kind === 'layby' ? 'Pay by' : 'Due' }, { head: 'Status' });
+  const cards = [
+    [kind === 'layby' ? 'Still to pay on laybys' : 'Total owed on credit', rMoney(sumOf(open, 'balance'))],
+    ['Open accounts', String(open.length)],
+    ['Already paid in', rMoney(sumOf(open, 'paid'))],
+    ['Overdue', `${late.length} · ${rMoney(sumOf(late, 'balance'))}`, late.length ? 'money-out' : '']
+  ];
+  if (kind === 'layby') cards.push(['Paid, waiting to collect', String(ready.length)]);
+  return rCards(cards) + rTable(kind === 'layby' ? 'Laybys being paid' : 'Credit sales still owing', cols, open.map(d => {
+    const lateNow = isAccountOverdue(d);
+    const what = kind === 'layby' ? (d.items || '') : (d.assetDescription || d.items || '');
+    const cells = [escapeHtml(d.name), escapeHtml(d.phone)];
+    const csv = [d.name, d.phone];
+    if (isHQ) { cells.push(escapeHtml(d.branch)); csv.push(d.branch); }
+    cells.push(escapeHtml(what), rMoney(d.total), rMoney(d.paid), `<strong class="money-out">${rMoney(d.balance)}</strong>`,
+      `<span class="${lateNow ? 'money-out' : ''}">${escapeHtml(shortDate(d.dueDate))}</span>`, lateNow ? `<strong class="money-out">Overdue ${daysLate(d)} days</strong>` : 'On time');
+    csv.push(what, rNum(d.total), rNum(d.paid), rNum(d.balance), shortDate(d.dueDate), lateNow ? `Overdue ${daysLate(d)} days` : 'On time');
+    return { cells, csv };
+  }), { empty: kind === 'layby' ? 'No laybys being paid.' : 'No credit sales owing.' });
 }
