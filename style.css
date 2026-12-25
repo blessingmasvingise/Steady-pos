@@ -680,3 +680,47 @@ dialog.sa-dialog { margin: auto; }
   #print-quote .quote-items tfoot td { font-weight: bold; font-size: 13pt; }
   #print-quote .quote-foot { margin-top: 30px; font-size: 9pt; color: #444; }
 }
+
+/* ---------- Human Resources ---------- */
+#hrTabs { flex-wrap: wrap; }
+.hr-check { display: flex; align-items: center; gap: 8px; margin: 8px 0; cursor: pointer; }
+.hr-check input { width: auto; }
+.hr-warning { padding: 10px 12px; background: #fef3c7; color: #92400e; border-radius: 8px; }
+.hr-left td { color: var(--text-muted); }
+.hr-modal { max-width: 720px; max-height: 90vh; overflow-y: auto; }
+.hr-modal h3 { margin: 15px 0 8px; font-size: 1rem; }
+.pay-line { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+.pay-line .pl-name { flex: 2; min-width: 0; }
+.pay-line .pl-amount { flex: 1; min-width: 0; }
+.pay-line .pl-taxable { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 0.9rem; }
+.pay-line .pl-taxable input { width: auto; }
+.pay-line .pl-remove { padding: 8px 10px; }
+.hr-bands { max-width: 560px; margin-bottom: 8px; }
+.hr-bands input { width: 110px; padding: 6px; }
+#print-payslip { display: none; }
+
+@media print {
+  body.printing-audit #payroll-print-area, body.printing-audit #payroll-print-area * { visibility: visible; }
+  body.printing-audit #payroll-print-area { width: 100%; padding: 0; }
+  body.printing-payslip * { visibility: hidden; }
+  body.printing-payslip > *:not(#print-payslip) { display: none !important; }
+  body.printing-payslip #print-payslip, body.printing-payslip #print-payslip * { visibility: visible; }
+  body.printing-payslip #print-payslip { display: block !important; color: #000; background: #fff; font-family: Arial, Helvetica, sans-serif; font-size: 11pt; }
+  #print-payslip .payslip { padding: 10mm; break-after: page; }
+  #print-payslip .payslip:last-child { break-after: auto; }
+  #print-payslip .quote-head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px; }
+  #print-payslip h1 { margin: 0; font-size: 18pt; }
+  #print-payslip h2 { margin: 0; font-size: 16pt; letter-spacing: 2px; }
+  #print-payslip .quote-title { text-align: right; }
+  #print-payslip p { margin: 4px 0; }
+  #print-payslip .quote-meta td { padding: 2px 12px 2px 0; }
+  #print-payslip .quote-meta td:first-child { font-weight: bold; }
+  #print-payslip .payslip-cols { display: flex; gap: 12px; align-items: flex-start; }
+  #print-payslip .quote-items { flex: 1; border-collapse: collapse; margin: 14px 0; }
+  #print-payslip .quote-items th, #print-payslip .quote-items td { border: 1px solid #000; padding: 5px 7px; text-align: left; }
+  #print-payslip .quote-items th { background: #eee; }
+  #print-payslip .quote-items .num { text-align: right; }
+  #print-payslip .quote-items tfoot td { font-weight: bold; }
+  #print-payslip .payslip-net { font-size: 15pt; font-weight: bold; border: 2px solid #000; padding: 8px; text-align: right; }
+  #print-payslip .quote-foot { margin-top: 30px; font-size: 9pt; color: #444; }
+}

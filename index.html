@@ -493,6 +493,7 @@
       <div class="nav-item" id="nav-finance" onclick="switchView('finance')">Finance &amp; Till</div>
       <div class="nav-item" id="nav-shifts" onclick="switchView('shifts')">🧾 Shift Reports</div>
       <div class="nav-item" id="nav-reports" onclick="switchView('reports')">📊 Reports</div>
+      <div class="nav-item" id="nav-hr" onclick="switchView('hr')">👥 Human Resources</div>
       <div class="nav-item" id="nav-transfers" onclick="switchView('transfers')">Interbranch Transfers</div>
       <div class="nav-item" id="nav-laybys" onclick="switchView('laybys')">📦 Laybys</div>
       <div class="nav-item" id="nav-debtors" onclick="switchView('debtors')">🤝 Debtors</div>
@@ -859,6 +860,195 @@
         <div id="reports-print-area">
           <p class="print-only" id="report-print-meta" style="margin-bottom: 15px; text-align: center; color: gray;"></p>
           <div id="reportOutput"></div>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           HUMAN RESOURCES: employees, payslips and payroll (app.js → HUMAN RESOURCES), Admins and Managers
+           ========================================== -->
+      <div id="view-hr" style="display: none;">
+        <div class="header no-print">
+          <h1>👥 Human Resources</h1>
+          <div class="hist-ranges" id="hrTabs">
+            <button type="button" data-tab="employees" aria-pressed="true" onclick="showHRTab('employees')">Employees</button>
+            <button type="button" data-tab="payroll" aria-pressed="false" onclick="showHRTab('payroll')">Payroll &amp; payslips</button>
+            <button type="button" data-tab="rates" aria-pressed="false" onclick="showHRTab('rates')">Pay rates</button>
+          </div>
+        </div>
+        <p id="hrError" class="load-error no-print" role="alert" style="display: none;"></p>
+
+        <div id="hr-employees">
+          <div class="inv-totals">
+            <div><span>Active employees</span><strong id="hr-emp-count">0</strong></div>
+            <div><span>Basic salaries a month</span><strong id="hr-emp-basic">0.00</strong></div>
+          </div>
+          <div class="inv-filters">
+            <input type="text" id="empSearch" placeholder="Search name, number, job, phone or ID..." oninput="renderEmployees()">
+            <label class="hr-check"><input type="checkbox" id="empShowLeft" onchange="renderEmployees()"> Show people who have left</label>
+            <button type="button" class="btn-primary" onclick="openEmployeeModal()">+ Add employee</button>
+          </div>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th class="inv-item">Employee</th><th>Job</th><th>Branch</th><th>Phone</th><th class="inv-num">Basic salary</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="employeesTableBody"><tr><td class="inv-empty" colspan="7">Loading employees...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="hr-payroll" style="display: none;">
+          <p id="payrollRatesWarning" class="hr-warning no-print" style="display: none;">⚠️ The pay rates haven't been checked yet. Open <b>Pay rates</b> and compare them with the current ZIMRA tax tables and NSSA rates before you pay anyone.</p>
+          <div class="inv-filters no-print">
+            <label>Month <input type="month" id="payrollMonth" onchange="loadPayroll()"></label>
+            <button type="button" class="btn-primary" id="makePayslipsBtn" onclick="makePayslips()">Make payslips</button>
+            <button type="button" class="btn-primary" id="payAllBtn" onclick="openPayModal()" style="background-color: #059669;">Pay unpaid</button>
+            <button type="button" class="btn-primary" onclick="printPayslips()" style="background-color: var(--sc-navy);">🖨️ Print payslips</button>
+            <button type="button" class="btn-primary" onclick="printPayrollSummary()" style="background-color: var(--sc-navy);">🖨️ Print summary</button>
+            <button type="button" class="btn-primary" onclick="downloadPayrollCSV()" style="background-color: var(--sc-navy);">⬇ Excel CSV</button>
+          </div>
+          <div id="payroll-print-area">
+            <p class="print-only" id="payroll-print-meta" style="margin-bottom: 15px; text-align: center; color: gray;"></p>
+            <div class="inv-totals">
+              <div><span>Gross pay</span><strong id="hr-pay-gross">0.00</strong></div>
+              <div><span>PAYE + AIDS levy (to ZIMRA)</span><strong id="hr-pay-tax">0.00</strong></div>
+              <div><span>NSSA, both shares</span><strong id="hr-pay-nssa">0.00</strong></div>
+              <div><span>Net pay</span><strong id="hr-pay-net">0.00</strong></div>
+              <div><span>Paid</span><strong id="hr-pay-status">-</strong></div>
+            </div>
+            <div class="table-scroll-container">
+              <table class="audit-table inv-table">
+                <thead><tr><th class="inv-item">Employee</th><th class="inv-num">Gross</th><th class="inv-num">PAYE</th><th class="inv-num">AIDS levy</th><th class="inv-num">NSSA</th><th class="inv-num">Other</th><th class="inv-num">Net pay</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+                <tbody id="payrollTableBody"><tr><td class="inv-empty" colspan="9">Loading payslips...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="hr-rates" style="display: none;">
+          <p class="hr-warning">These amounts decide the PAYE, AIDS levy and NSSA on every payslip. The starting values are an example only: <b>check them against the current ZIMRA tax tables and NSSA rates</b> (they usually change in the national budget) and press Save. Payslips are worked out in the shop's main currency.</p>
+          <p id="ratesStatus" style="color: var(--text-muted);"></p>
+          <p id="ratesAdminOnly" style="display: none;"><b>Only an Admin can change these.</b></p>
+          <h3>PAYE tax bands (monthly taxable income)</h3>
+          <table class="audit-table hr-bands">
+            <thead><tr><th>From</th><th>Up to</th><th>Tax on this part</th><th></th></tr></thead>
+            <tbody id="payeBands"></tbody>
+          </table>
+          <button type="button" class="pos-back-btn rates-edit" onclick="addPayeBand()">+ Add a band</button>
+          <div class="form-pair" style="margin-top: 15px;">
+            <div class="form-group"><label for="rateAids">AIDS levy (% of PAYE)</label><input type="number" id="rateAids" min="0" max="100" step="0.01"></div>
+            <div class="form-group"><label for="rateNssaCeiling">NSSA ceiling: most monthly pay NSSA is charged on (0 = no limit)</label><input type="number" id="rateNssaCeiling" min="0" step="0.01"></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="rateNssa">NSSA: employee's share (%)</label><input type="number" id="rateNssa" min="0" max="100" step="0.01"></div>
+            <div class="form-group"><label for="rateNssaEmployer">NSSA: employer's share (%)</label><input type="number" id="rateNssaEmployer" min="0" max="100" step="0.01"></div>
+          </div>
+          <label class="hr-check"><input type="checkbox" id="rateNssaBeforeTax"> Take the employee's NSSA off before working out PAYE</label>
+          <div class="sale-modal-actions" style="justify-content: flex-start; margin-top: 15px;">
+            <button type="button" class="pos-back-btn rates-edit" onclick="resetPayRates()">Starting values</button>
+            <button type="button" class="btn-primary rates-edit" onclick="savePayRates()">Save pay rates</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="employeeModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="employeeTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box hr-modal">
+          <h2 id="employeeTitle">Add employee</h2>
+          <input type="hidden" id="empId">
+          <div class="form-pair">
+            <div class="form-group"><label for="empName">Full name</label><input type="text" id="empName" maxlength="80"></div>
+            <div class="form-group"><label for="empNo">Employee number</label><input type="text" id="empNo" maxlength="20"></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="empJob">Job title</label><input type="text" id="empJob" maxlength="60" placeholder="e.g. Shop assistant"></div>
+            <div class="form-group"><label for="empBranch">Branch</label><select id="empBranch"></select></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="empPhone">Phone</label><input type="tel" id="empPhone" maxlength="20"></div>
+            <div class="form-group"><label for="empEmail">Email (optional)</label><input type="email" id="empEmail" maxlength="80"></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="empIdNumber">National ID number</label><input type="text" id="empIdNumber" maxlength="30"></div>
+            <div class="form-group"><label for="empNssaNo">NSSA number (optional)</label><input type="text" id="empNssaNo" maxlength="30"></div>
+          </div>
+          <div class="form-group"><label for="empAddress">Home address (optional)</label><input type="text" id="empAddress" maxlength="150"></div>
+          <div class="form-group"><label for="empNextOfKin">Next of kin and their phone (optional)</label><input type="text" id="empNextOfKin" maxlength="100"></div>
+          <div class="form-pair">
+            <div class="form-group"><label for="empStart">Started on</label><input type="date" id="empStart"></div>
+            <div class="form-group"><label for="empBasic">Basic salary a month (<span class="currency-symbol"></span>)</label><input type="number" id="empBasic" min="0" step="0.01"></div>
+          </div>
+          <div class="form-pair">
+            <div class="form-group"><label for="empPayMethod">Paid by</label>
+              <select id="empPayMethod"><option value="Bank">Bank transfer</option><option value="EcoCash">EcoCash / mobile money</option><option value="Cash">Cash</option></select></div>
+            <div class="form-group"><label for="empPayAccount">Bank account or EcoCash number</label><input type="text" id="empPayAccount" maxlength="60"></div>
+          </div>
+          <h3>Allowances every month</h3>
+          <div id="empAllowances"></div>
+          <button type="button" class="pos-back-btn" onclick="addPayLine('empAllowances', true)">+ Add allowance</button>
+          <h3>Deductions every month (besides PAYE and NSSA)</h3>
+          <div id="empDeductions"></div>
+          <button type="button" class="pos-back-btn" onclick="addPayLine('empDeductions', false)">+ Add deduction</button>
+          <div class="form-group" style="margin-top: 10px;"><label for="empNotes">Notes (optional)</label><textarea id="empNotes" rows="2" maxlength="500"></textarea></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeEmployeeModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveEmployeeBtn" onclick="saveEmployee()">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="slipEditModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="slipEditTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box hr-modal">
+          <h2 id="slipEditTitle">Payslip</h2>
+          <p>Change this month only: add overtime, a bonus, a salary advance to take back, unpaid days and so on. The employee's record is not changed.</p>
+          <h3>Earnings</h3>
+          <div id="slipEarnings" oninput="updateSlipPreview()" onchange="updateSlipPreview()"></div>
+          <button type="button" class="pos-back-btn" onclick="addPayLine('slipEarnings', true)">+ Add earnings</button>
+          <h3>Deductions (PAYE, AIDS levy and NSSA are added by themselves)</h3>
+          <div id="slipDeductions" oninput="updateSlipPreview()"></div>
+          <button type="button" class="pos-back-btn" onclick="addPayLine('slipDeductions', false)">+ Add deduction</button>
+          <p id="slipPreview" class="restock-summary" style="margin-top: 12px;"></p>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closePayslipEdit()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveSlipBtn" onclick="savePayslipEdit()">Save payslip</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="paySlipsModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="paySlipsTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="paySlipsTitle">Pay salaries</h2>
+          <p id="paySlipsSummary" class="restock-summary"></p>
+          <div class="form-pair">
+            <div class="form-group">
+              <label for="paySlipsTender">Paid from</label>
+              <select id="paySlipsTender">
+                <option value="Bank / Other">🏦 Bank / Other</option>
+                <option value="Cash (USD)">💵 Till cash (base currency)</option>
+                <option value="Cash (ZiG)">💵 Till cash (ZiG)</option>
+                <option value="EcoCash">📱 EcoCash/Mobile</option>
+              </select>
+            </div>
+            <div class="form-group"><label for="paySlipsBranch">Branch it comes out of</label><select id="paySlipsBranch"></select></div>
+          </div>
+          <label class="hr-check"><input type="checkbox" id="paySlipsBills" checked> Add what's owed to ZIMRA (PAYE + AIDS levy) and NSSA to Creditors, due on the 10th of next month</label>
+          <p style="color: var(--text-muted); font-size: 0.9rem;">The net pay is recorded in Finance &amp; Till as "Salaries &amp; wages". Paid payslips can no longer be edited.</p>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closePayModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="paySlipsBtn" onclick="confirmPaySlips()">Mark as paid</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="slipHistoryModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="slipHistoryTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="slipHistoryTitle">Payslips</h2>
+          <div class="table-scroll-container">
+            <table class="audit-table">
+              <thead><tr><th>Month</th><th class="inv-num">Gross</th><th class="inv-num">Net pay</th><th>Status</th></tr></thead>
+              <tbody id="slipHistoryBody"></tbody>
+            </table>
+          </div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="document.getElementById('slipHistoryModal').style.display = 'none'">Close</button>
+          </div>
         </div>
       </div>
 
@@ -1988,6 +2178,9 @@
       <p class="quote-foot">This is a quotation, not a receipt or an invoice. Prices are held until the date above, as long as the items are in stock.<br>Powered by Steady Core POS</p>
     </div>
 
+    <!-- A4 payslips: filled in by printPayslips() and only visible when printing -->
+    <div id="print-payslip"></div>
+
     <!-- 80mm receipt: hidden on screen, filled in by prepareReceipt() and only visible when printing -->
     <div id="print-receipt">
       <div class="receipt-header">
@@ -2063,7 +2256,7 @@
         if (typeof cashierMayOpen === 'function' && !cashierMayOpen(viewName)) viewName = 'pos';
         document.getElementById('view-shifts').style.display = 'none';
         document.getElementById('nav-shifts').classList.remove('active');
-        ['quotes', 'reports'].forEach(v => {
+        ['quotes', 'reports', 'hr'].forEach(v => {
           document.getElementById('view-' + v).style.display = 'none';
           document.getElementById('nav-' + v).classList.remove('active');
         });
@@ -2118,6 +2311,12 @@
           document.getElementById('view-reports').style.display = 'block';
           document.getElementById('nav-reports').classList.add('active');
           if(typeof openReports === 'function') openReports();
+        } else if (viewName === 'hr') {
+          // Salaries are for managers and admins only
+          if (typeof canManageStock === 'function' && !canManageStock()) return switchView('pos');
+          document.getElementById('view-hr').style.display = 'block';
+          document.getElementById('nav-hr').classList.add('active');
+          if(typeof openHR === 'function') openHR();
         } else if (viewName === 'inventory') {
           document.getElementById('view-inventory').style.display = 'block';
           document.getElementById('nav-inventory').classList.add('active');

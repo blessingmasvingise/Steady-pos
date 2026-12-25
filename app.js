@@ -396,7 +396,7 @@ const DAY_MS = 86400000;
 const PLAN_VIEWS = {
   starter: ['dashboard', 'pos', 'inventory', 'history', 'settings'],
   business: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors'],
-  pro: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors', 'insights']
+  pro: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors', 'insights', 'hr']
 };
 // Smaller pieces: 'credit' = layby and credit sales at the till and Credit Packages; 'whatsapp' = the assistant
 const PLAN_EXTRAS = { starter: [], business: ['credit'], pro: ['credit', 'whatsapp'] };
@@ -1551,7 +1551,7 @@ function applyUserRoles(user) {
     branchSelect.disabled = false;
     branchSelect.value = user.branch || "HQ";
   }
-  ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'reports', 'transfers', 'creditors', 'settings'].forEach(view => {
+  ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'reports', 'hr', 'transfers', 'creditors', 'settings'].forEach(view => {
     document.getElementById('nav-' + view).style.display = cashier ? 'none' : 'block';
   });
   ['pos', 'quotes', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
@@ -1613,6 +1613,7 @@ function branchChanged() {
   else if (document.getElementById('view-pnl') && document.getElementById('view-pnl').style.display === 'block') loadPnLData();
   else if (document.getElementById('view-quotes').style.display === 'block') loadQuotes();
   else if (document.getElementById('view-reports').style.display === 'block' && currentReport !== 'branches') loadReport();
+  else if (document.getElementById('view-hr').style.display === 'block') loadHR();
 }
 
 // ==========================================
@@ -6882,7 +6883,7 @@ const REPORT_BUILDERS = {
     const expenseTotal = expenses.reduce((s, e) => s + Number(e.amount), 0);
     const withdrawals = entries.filter(e => e.type === 'Owner Withdrawal' && !e.voided).reduce((s, e) => s + Number(e.amount), 0);
     const byWhat = {};
-    expenses.forEach(e => { const k = (e.description || 'Other').trim(); byWhat[k] = (byWhat[k] || 0) + Number(e.amount); });
+    expenses.forEach(e => { const k = (e.category || e.description || 'Other').trim(); byWhat[k] = (byWhat[k] || 0) + Number(e.amount); });
     const gross = revenue - cogs;
     const net = gross + other - expenseTotal;
     const lines = [
@@ -7043,4 +7044,748 @@ async function accountReport(branch, kind) {
     csv.push(what, rNum(d.total), rNum(d.paid), rNum(d.balance), shortDate(d.dueDate), lateNow ? `Overdue ${daysLate(d)} days` : 'On time');
     return { cells, csv };
   }), { empty: kind === 'layby' ? 'No laybys being paid.' : 'No credit sales owing.' });
+}
+
+// ==========================================
+// HUMAN RESOURCES: employees, monthly payslips and payroll (Pro plan, Admins and Managers)
+// ==========================================
+// employees: one record per person. payslips: one per employee per month, id `${employeeId}_${YYYY-MM}`.
+// A payslip is a Draft until it is paid; paying books the net pay in Finance as "Salaries & wages"
+// and can add the PAYE, AIDS levy and NSSA owed to Creditors, so they are paid on time.
+// Pay rates live in settings/payroll_<shop>. The defaults are a starting point only: the owner
+// checks them against the current ZIMRA tables and NSSA rates (they change in the national budget).
+
+const PAYROLL_CATEGORY = 'Salaries & wages';
+const PAYROLL_DEFAULTS = {
+  payeBands: [
+    { upTo: 100, rate: 0 }, { upTo: 300, rate: 20 }, { upTo: 1000, rate: 25 },
+    { upTo: 2000, rate: 30 }, { upTo: 3000, rate: 35 }, { upTo: null, rate: 40 }
+  ],
+  aidsLevy: 3,          // % of PAYE
+  nssaRate: 4.5,        // employee's share, % of insurable earnings
+  employerNssaRate: 4.5,
+  nssaCeiling: 700,     // most earnings NSSA is worked out on, per month (0 = no limit)
+  nssaBeforeTax: true   // the employee's NSSA comes off before PAYE is worked out
+};
+
+let payrollRates = null;      // as saved, or null if never saved (the defaults are used)
+let hrEmployees = [];
+let hrPayslips = [];          // the month showing on the Payroll tab
+let hrTab = 'employees';
+let hrLoadId = 0;
+let editingPayslip = null;
+let payingSlips = [];
+
+function hrRates() {
+  return Object.assign({}, PAYROLL_DEFAULTS, payrollRates || {});
+}
+
+// ---------- The sums (no screen code, so they can be checked on their own) ----------
+function bandTax(amount, bands) {
+  let tax = 0, from = 0;
+  for (const b of bands) {
+    const to = b.upTo === null || b.upTo === undefined || b.upTo === '' ? Infinity : Number(b.upTo);
+    if (amount > from) tax += (Math.min(amount, to) - from) * (Number(b.rate) || 0) / 100;
+    if (amount <= to) break;
+    from = to;
+  }
+  return tax;
+}
+
+function calcPayslip(earnings, deductions, rates) {
+  const r = Object.assign({}, PAYROLL_DEFAULTS, rates || {});
+  const lines = (earnings || []).filter(e => Number(e.amount) > 0)
+    .map(e => ({ name: String(e.name || 'Earnings'), amount: roundMoney(Number(e.amount)), taxable: e.taxable !== false }));
+  const other = (deductions || []).filter(d => Number(d.amount) > 0)
+    .map(d => ({ name: String(d.name || 'Deduction'), amount: roundMoney(Number(d.amount)) }));
+  const gross = roundMoney(lines.reduce((s, e) => s + e.amount, 0));
+  const taxableEarnings = lines.filter(e => e.taxable).reduce((s, e) => s + e.amount, 0);
+  const ceiling = Number(r.nssaCeiling) || 0;
+  const insurable = ceiling > 0 ? Math.min(gross, ceiling) : gross;
+  const nssa = roundMoney(insurable * (Number(r.nssaRate) || 0) / 100);
+  const employerNssa = roundMoney(insurable * (Number(r.employerNssaRate) || 0) / 100);
+  const taxable = roundMoney(Math.max(0, taxableEarnings - (r.nssaBeforeTax ? nssa : 0)));
+  const paye = roundMoney(bandTax(taxable, r.payeBands || []));
+  const aidsLevy = roundMoney(paye * (Number(r.aidsLevy) || 0) / 100);
+  const otherTotal = roundMoney(other.reduce((s, d) => s + d.amount, 0));
+  const totalDeductions = roundMoney(paye + aidsLevy + nssa + otherTotal);
+  return {
+    earnings: lines, deductions: other, gross, taxable, paye, aidsLevy, nssa, employerNssa,
+    otherDeductions: otherTotal, totalDeductions, net: roundMoney(gross - totalDeductions)
+  };
+}
+
+function periodNow() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function periodLabel(period) {
+  const [y, m] = String(period).split('-').map(Number);
+  if (!y || !m) return String(period || '');
+  return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+}
+
+// Works for this month: started on or before its last day, and hadn't left before its first day
+function worksInPeriod(emp, period) {
+  const [y, m] = period.split('-').map(Number);
+  const first = `${period}-01`;
+  const last = `${period}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+  if (emp.startDate && emp.startDate > last) return false;
+  if (emp.status === 'Left' && emp.leftDate && emp.leftDate < first) return false;
+  if (emp.status === 'Left' && !emp.leftDate) return false;
+  return true;
+}
+
+function slipFromEmployee(emp, period, rates) {
+  const earnings = [{ name: 'Basic salary', amount: Number(emp.basicSalary) || 0, taxable: true }]
+    .concat((emp.allowances || []).map(a => ({ name: a.name, amount: a.amount, taxable: a.taxable !== false })));
+  const sums = calcPayslip(earnings, emp.deductions || [], rates);
+  return Object.assign({
+    employeeId: emp.id, employeeName: emp.name, empNo: emp.empNo || '', jobTitle: emp.jobTitle || '',
+    branch: emp.branch || 'HQ', idNumber: emp.idNumber || '', nssaNumber: emp.nssaNumber || '',
+    payTo: [emp.payMethod, emp.payAccount].filter(Boolean).join(': '),
+    period: period, status: 'Draft', tenantId: currentTenantId()
+  }, sums);
+}
+
+// ---------- Opening the screen ----------
+async function openHR() {
+  await loadPayrollRates();
+  showHRTab(hrTab);
+}
+
+function loadHR() {
+  if (hrTab === 'payroll') loadPayroll(); else if (hrTab === 'rates') showPayRates(); else loadEmployees();
+}
+
+function showHRTab(tab) {
+  hrTab = tab;
+  ['employees', 'payroll', 'rates'].forEach(t => {
+    document.getElementById('hr-' + t).style.display = t === tab ? 'block' : 'none';
+    const btn = document.querySelector(`#hrTabs [data-tab="${t}"]`);
+    if (btn) btn.setAttribute('aria-pressed', t === tab ? 'true' : 'false');
+  });
+  if (tab === 'payroll' && !document.getElementById('payrollMonth').value) document.getElementById('payrollMonth').value = periodNow();
+  loadHR();
+}
+
+async function loadPayrollRates() {
+  try {
+    const snap = await db.collection('settings').doc('payroll_' + currentTenantId()).get();
+    payrollRates = snap.exists ? snap.data() : null;
+  } catch (e) {
+    console.error("Could not load the pay rates:", e);
+  }
+}
+
+// ---------- Employees ----------
+async function loadEmployees() {
+  const loadId = ++hrLoadId;
+  showLoadError('hrError', null);
+  const body = document.getElementById('employeesTableBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="7">Loading employees...</td></tr>';
+  try {
+    const snap = await db.collection('employees').where('tenantId', '==', currentTenantId()).get();
+    if (loadId !== hrLoadId) return;
+    hrEmployees = snap.docs.map(doc => Object.assign({ id: doc.id }, doc.data()))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    renderEmployees();
+  } catch (error) {
+    if (loadId !== hrLoadId) return;
+    body.innerHTML = '<tr><td class="inv-empty" colspan="7">Nothing to show.</td></tr>';
+    showLoadError('hrError', error);
+  }
+}
+
+function branchEmployees() {
+  const branch = document.getElementById('activeBranch').value;
+  return hrEmployees.filter(e => branch === 'HQ' || e.branch === branch);
+}
+
+function renderEmployees() {
+  const showLeft = document.getElementById('empShowLeft').checked;
+  const term = document.getElementById('empSearch').value.trim().toLowerCase();
+  const mine = branchEmployees();
+  const active = mine.filter(e => e.status !== 'Left');
+  document.getElementById('hr-emp-count').textContent = active.length;
+  document.getElementById('hr-emp-basic').textContent = moneyText(active.reduce((s, e) => s + (Number(e.basicSalary) || 0), 0));
+  const rows = mine.filter(e => (showLeft || e.status !== 'Left') &&
+    (!term || [e.name, e.empNo, e.jobTitle, e.phone, e.idNumber].join(' ').toLowerCase().includes(term)));
+  const body = document.getElementById('employeesTableBody');
+  if (!rows.length) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="7">${mine.length ? 'No employees match.' : 'No employees yet. Press "+ Add employee".'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows.map(e => `
+    <tr${e.status === 'Left' ? ' class="hr-left"' : ''}>
+      <td class="inv-item"><b>${escapeHtml(e.name)}</b>${e.empNo ? `<br><small>${escapeHtml(e.empNo)}</small>` : ''}</td>
+      <td data-label="Job">${escapeHtml(e.jobTitle || '')}</td>
+      <td data-label="Branch">${escapeHtml(e.branch || '')}</td>
+      <td data-label="Phone">${escapeHtml(e.phone || '')}</td>
+      <td class="inv-num" data-label="Basic salary">${moneyText(Number(e.basicSalary) || 0)}</td>
+      <td data-label="Status">${e.status === 'Left' ? `<span class="q-badge q-cancelled">Left${e.leftDate ? ' ' + escapeHtml(e.leftDate) : ''}</span>` : '<span class="q-badge q-open">Active</span>'}</td>
+      <td class="inv-actions no-print" data-label="Actions">
+        <button type="button" onclick="openEmployeeModal('${e.id}')">Edit</button>
+        <button type="button" onclick="openPayslipHistory('${e.id}')">Payslips</button>
+        ${e.status === 'Left'
+          ? `<button type="button" onclick="setEmployeeLeft('${e.id}', false)">Rehire</button>`
+          : `<button type="button" class="inv-delete" onclick="setEmployeeLeft('${e.id}', true)">Left</button>`}
+      </td>
+    </tr>`).join('');
+}
+
+// Lines editor for allowances and deductions: rows of name, amount (and "taxed" for earnings)
+function renderPayLines(containerId, lines, withTaxable) {
+  const box = document.getElementById(containerId);
+  box.innerHTML = (lines || []).map((l, i) => `
+    <div class="pay-line" data-i="${i}">
+      <input type="text" class="pl-name" maxlength="60" placeholder="${withTaxable ? 'e.g. Transport allowance' : 'e.g. Loan repayment'}" value="${escapeHtml(l.name || '')}">
+      <input type="number" class="pl-amount" min="0" step="0.01" placeholder="Amount" value="${l.amount === undefined || l.amount === '' ? '' : Number(l.amount)}">
+      ${withTaxable ? `<label class="pl-taxable"><input type="checkbox" class="pl-tax" ${l.taxable === false ? '' : 'checked'}> taxed</label>` : ''}
+      <button type="button" class="pos-back-btn pl-remove" aria-label="Remove line" onclick="removePayLine('${containerId}', ${i}, ${withTaxable})">✕</button>
+    </div>`).join('');
+}
+
+function readPayLines(containerId, withTaxable) {
+  return Array.from(document.querySelectorAll(`#${containerId} .pay-line`)).map(row => {
+    const line = { name: row.querySelector('.pl-name').value.trim(), amount: roundMoney(Number(row.querySelector('.pl-amount').value) || 0) };
+    if (withTaxable) line.taxable = row.querySelector('.pl-tax').checked;
+    return line;
+  });
+}
+
+function addPayLine(containerId, withTaxable) {
+  const lines = readPayLines(containerId, withTaxable);
+  lines.push(withTaxable ? { name: '', amount: '', taxable: true } : { name: '', amount: '' });
+  renderPayLines(containerId, lines, withTaxable);
+  if (containerId.startsWith('slip')) updateSlipPreview();
+}
+
+function removePayLine(containerId, index, withTaxable) {
+  const lines = readPayLines(containerId, withTaxable);
+  lines.splice(index, 1);
+  renderPayLines(containerId, lines, withTaxable);
+  if (containerId.startsWith('slip')) updateSlipPreview();
+}
+
+function nextEmpNo() {
+  const nums = hrEmployees.map(e => Number(String(e.empNo || '').replace(/\D/g, '')) || 0);
+  return 'EMP-' + String((nums.length ? Math.max(...nums) : 0) + 1).padStart(3, '0');
+}
+
+function openEmployeeModal(id) {
+  if (!canManageStock()) return;
+  const emp = id ? hrEmployees.find(e => e.id === id) : null;
+  const set = (field, value) => { document.getElementById(field).value = value === undefined || value === null ? '' : value; };
+  document.getElementById('employeeTitle').textContent = emp ? 'Edit employee' : 'Add employee';
+  set('empId', emp ? emp.id : '');
+  set('empName', emp && emp.name);
+  set('empNo', emp ? emp.empNo : nextEmpNo());
+  set('empJob', emp && emp.jobTitle);
+  set('empPhone', emp && emp.phone);
+  set('empEmail', emp && emp.email);
+  set('empIdNumber', emp && emp.idNumber);
+  set('empAddress', emp && emp.address);
+  set('empStart', emp ? emp.startDate : toDateInput(new Date()));
+  set('empBasic', emp ? emp.basicSalary : '');
+  set('empNssaNo', emp && emp.nssaNumber);
+  set('empPayMethod', (emp && emp.payMethod) || 'Bank');
+  set('empPayAccount', emp && emp.payAccount);
+  set('empNextOfKin', emp && emp.nextOfKin);
+  set('empNotes', emp && emp.notes);
+  fillBranchSelect('empBranch', emp ? emp.branch : document.getElementById('activeBranch').value);
+  renderPayLines('empAllowances', emp ? emp.allowances : [], true);
+  renderPayLines('empDeductions', emp ? emp.deductions : [], false);
+  document.getElementById('employeeModal').style.display = 'flex';
+  document.getElementById('empName').focus();
+}
+
+function closeEmployeeModal() {
+  document.getElementById('employeeModal').style.display = 'none';
+}
+
+async function saveEmployee() {
+  if (!canManageStock()) return;
+  const value = id => document.getElementById(id).value.trim();
+  const id = value('empId');
+  const name = value('empName');
+  const basic = Number(value('empBasic'));
+  if (!name) return alert("Enter the employee's name.");
+  if (!(basic >= 0) || value('empBasic') === '') return alert("Enter the basic monthly salary (0 or more).");
+  if (!value('empStart')) return alert("Enter the date they started.");
+  const allowances = readPayLines('empAllowances', true).filter(l => l.name || l.amount);
+  const deductions = readPayLines('empDeductions', false).filter(l => l.name || l.amount);
+  if ([...allowances, ...deductions].some(l => !l.name || !(l.amount > 0))) return alert("Each allowance and deduction needs a name and an amount above 0, or remove the empty line.");
+
+  const record = {
+    name: name, empNo: value('empNo'), jobTitle: value('empJob'), phone: value('empPhone'), email: value('empEmail'),
+    idNumber: value('empIdNumber'), address: value('empAddress'), startDate: value('empStart'),
+    basicSalary: roundMoney(basic), branch: value('empBranch'), nssaNumber: value('empNssaNo'),
+    payMethod: value('empPayMethod'), payAccount: value('empPayAccount'), nextOfKin: value('empNextOfKin'),
+    notes: value('empNotes'), allowances: allowances, deductions: deductions, tenantId: currentTenantId()
+  };
+  const btn = document.getElementById('saveEmployeeBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    if (id) batch.update(db.collection('employees').doc(id), Object.assign(record, { updatedBy: loggedInUser, updatedAt: timeNow() }));
+    else batch.set(db.collection('employees').doc(), Object.assign(record, { status: 'Active', createdBy: loggedInUser, createdAt: timeNow() }));
+    await commitOrQueue(batch, `Employee ${name}`);
+    closeEmployeeModal();
+    loadEmployees();
+  } catch (error) {
+    alert("The employee was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function setEmployeeLeft(id, left) {
+  const emp = hrEmployees.find(e => e.id === id);
+  if (!emp || !canManageStock()) return;
+  let update;
+  if (left) {
+    const date = prompt(`${emp.name} has left. On what date? (YYYY-MM-DD)\n\nThey stay on record, and get a payslip for that last month.`, toDateInput(new Date()));
+    if (date === null) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date.trim())) return alert("Enter the date as YYYY-MM-DD, for example 2026-12-31.");
+    update = { status: 'Left', leftDate: date.trim() };
+  } else {
+    if (!confirm(`Take ${emp.name} back on as an active employee?`)) return;
+    update = { status: 'Active', leftDate: null };
+  }
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('employees').doc(id), Object.assign(update, { updatedBy: loggedInUser, updatedAt: timeNow() }));
+    await commitOrQueue(batch, `Employee ${emp.name}`);
+    loadEmployees();
+  } catch (error) {
+    alert("Not saved: " + error.message);
+  }
+}
+
+// ---------- Payroll for a month ----------
+async function loadPayroll() {
+  const loadId = ++hrLoadId;
+  showLoadError('hrError', null);
+  const period = document.getElementById('payrollMonth').value || periodNow();
+  document.getElementById('payrollRatesWarning').style.display = payrollRates ? 'none' : '';
+  const body = document.getElementById('payrollTableBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="9">Loading payslips...</td></tr>';
+  try {
+    const [slips, emps] = await Promise.all([
+      db.collection('payslips').where('tenantId', '==', currentTenantId()).where('period', '==', period).get(),
+      db.collection('employees').where('tenantId', '==', currentTenantId()).get()
+    ]);
+    if (loadId !== hrLoadId) return;
+    hrEmployees = emps.docs.map(doc => Object.assign({ id: doc.id }, doc.data()));
+    const branch = document.getElementById('activeBranch').value;
+    hrPayslips = slips.docs.map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .filter(s => branch === 'HQ' || s.branch === branch)
+      .sort((a, b) => String(a.employeeName).localeCompare(String(b.employeeName)));
+    renderPayroll();
+  } catch (error) {
+    if (loadId !== hrLoadId) return;
+    body.innerHTML = '<tr><td class="inv-empty" colspan="9">Nothing to show.</td></tr>';
+    showLoadError('hrError', error);
+  }
+}
+
+function payrollTotals(slips) {
+  const sum = f => roundMoney(slips.reduce((s, x) => s + (Number(x[f]) || 0), 0));
+  return { gross: sum('gross'), paye: sum('paye'), aidsLevy: sum('aidsLevy'), nssa: sum('nssa'),
+    employerNssa: sum('employerNssa'), other: sum('otherDeductions'), net: sum('net') };
+}
+
+function renderPayroll() {
+  const period = document.getElementById('payrollMonth').value || periodNow();
+  const t = payrollTotals(hrPayslips);
+  const unpaid = hrPayslips.filter(s => s.status !== 'Paid');
+  const missing = branchEmployees().filter(e => worksInPeriod(e, period) && !hrPayslips.some(s => s.employeeId === e.id));
+  document.getElementById('hr-pay-gross').textContent = moneyText(t.gross);
+  document.getElementById('hr-pay-tax').textContent = moneyText(t.paye + t.aidsLevy);
+  document.getElementById('hr-pay-nssa').textContent = moneyText(t.nssa + t.employerNssa);
+  document.getElementById('hr-pay-net').textContent = moneyText(t.net);
+  document.getElementById('hr-pay-status').textContent = `${hrPayslips.length - unpaid.length} paid · ${unpaid.length} not yet`;
+  document.getElementById('makePayslipsBtn').textContent = missing.length
+    ? `Make payslips for ${missing.length} employee${missing.length === 1 ? '' : 's'}` : 'All payslips made';
+  document.getElementById('makePayslipsBtn').disabled = !missing.length;
+  document.getElementById('payAllBtn').disabled = !unpaid.length;
+  document.getElementById('payAllBtn').textContent = unpaid.length ? `Pay ${unpaid.length} unpaid (${moneyText(payrollTotals(unpaid).net)})` : 'Nothing to pay';
+
+  const body = document.getElementById('payrollTableBody');
+  if (!hrPayslips.length) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="9">No payslips for ${escapeHtml(periodLabel(period))} yet.${missing.length ? ' Press "Make payslips".' : ''}</td></tr>`;
+    return;
+  }
+  body.innerHTML = hrPayslips.map(s => `
+    <tr>
+      <td class="inv-item"><b>${escapeHtml(s.employeeName)}</b><br><small>${escapeHtml([s.jobTitle, s.branch].filter(Boolean).join(' · '))}</small></td>
+      <td class="inv-num" data-label="Gross">${moneyText(s.gross)}</td>
+      <td class="inv-num" data-label="PAYE">${moneyText(s.paye)}</td>
+      <td class="inv-num" data-label="AIDS levy">${moneyText(s.aidsLevy)}</td>
+      <td class="inv-num" data-label="NSSA">${moneyText(s.nssa)}</td>
+      <td class="inv-num" data-label="Other">${moneyText(s.otherDeductions)}</td>
+      <td class="inv-num" data-label="Net pay"><b>${moneyText(s.net)}</b></td>
+      <td data-label="Status">${s.status === 'Paid' ? `<span class="q-badge q-sold">Paid</span>` : '<span class="q-badge q-open">Not paid</span>'}</td>
+      <td class="inv-actions no-print" data-label="Actions">
+        <button type="button" onclick="printPayslips(['${s.id}'])">Print</button>
+        ${s.status === 'Paid' ? '' : `
+        <button type="button" onclick="openPayslipEdit('${s.id}')">Edit</button>
+        <button type="button" onclick="openPayModal(['${s.id}'])">Pay</button>
+        <button type="button" class="inv-delete" onclick="deletePayslip('${s.id}')">Delete</button>`}
+      </td>
+    </tr>`).join('');
+}
+
+async function makePayslips() {
+  if (!canManageStock()) return;
+  const period = document.getElementById('payrollMonth').value || periodNow();
+  const missing = branchEmployees().filter(e => worksInPeriod(e, period) && !hrPayslips.some(s => s.employeeId === e.id));
+  if (!missing.length) return;
+  if (!payrollRates && !confirm("The pay rates (PAYE bands, AIDS levy, NSSA) haven't been checked yet, so the starting values will be used.\n\nMake the payslips anyway? You can still edit them before paying.")) return;
+  const btn = document.getElementById('makePayslipsBtn');
+  btn.disabled = true;
+  try {
+    const rates = hrRates();
+    const batch = db.batch();
+    missing.forEach(e => batch.set(db.collection('payslips').doc(`${e.id}_${period}`),
+      Object.assign(slipFromEmployee(e, period, rates), { createdBy: loggedInUser, date: timeNow() })));
+    await commitOrQueue(batch, `Payslips for ${periodLabel(period)}`);
+    loadPayroll();
+  } catch (error) {
+    alert("The payslips were not made: " + error.message);
+    btn.disabled = false;
+  }
+}
+
+async function deletePayslip(id) {
+  const slip = hrPayslips.find(s => s.id === id);
+  if (!slip || slip.status === 'Paid') return;
+  if (!confirm(`Delete ${slip.employeeName}'s payslip for ${periodLabel(slip.period)}? You can make it again afterwards.`)) return;
+  try {
+    const batch = db.batch();
+    batch.delete(db.collection('payslips').doc(id));
+    await commitOrQueue(batch, `Delete payslip for ${slip.employeeName}`);
+    loadPayroll();
+  } catch (error) {
+    alert("Not deleted: " + error.message);
+  }
+}
+
+// ---------- Editing one payslip (overtime, bonus, advances...) ----------
+function openPayslipEdit(id) {
+  const slip = hrPayslips.find(s => s.id === id);
+  if (!slip || slip.status === 'Paid') return;
+  editingPayslip = slip;
+  document.getElementById('slipEditTitle').textContent = `${editingPayslip.employeeName} · ${periodLabel(editingPayslip.period)}`;
+  renderPayLines('slipEarnings', editingPayslip.earnings, true);
+  renderPayLines('slipDeductions', editingPayslip.deductions, false);
+  document.getElementById('slipEditModal').style.display = 'flex';
+  updateSlipPreview();
+}
+
+function closePayslipEdit() {
+  document.getElementById('slipEditModal').style.display = 'none';
+  editingPayslip = null;
+}
+
+function updateSlipPreview() {
+  const s = calcPayslip(readPayLines('slipEarnings', true), readPayLines('slipDeductions', false), hrRates());
+  document.getElementById('slipPreview').innerHTML =
+    `Gross ${moneyText(s.gross)} − PAYE ${moneyText(s.paye)} − AIDS levy ${moneyText(s.aidsLevy)} − NSSA ${moneyText(s.nssa)}` +
+    (s.otherDeductions ? ` − other ${moneyText(s.otherDeductions)}` : '') +
+    ` = <b>Net pay ${moneyText(s.net)}</b>` + (s.net < 0 ? ' <span class="money-out">(less than nothing: check the deductions)</span>' : '');
+}
+
+async function savePayslipEdit() {
+  if (!editingPayslip) return;
+  const earnings = readPayLines('slipEarnings', true).filter(l => l.name || l.amount);
+  const deductions = readPayLines('slipDeductions', false).filter(l => l.name || l.amount);
+  if ([...earnings, ...deductions].some(l => !l.name || !(l.amount > 0))) return alert("Each line needs a name and an amount above 0, or remove the empty line.");
+  const sums = calcPayslip(earnings, deductions, hrRates());
+  if (sums.net < 0) return alert("The deductions are more than the pay. Check the amounts.");
+  const btn = document.getElementById('saveSlipBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('payslips').doc(editingPayslip.id), Object.assign(sums, { updatedBy: loggedInUser, updatedAt: timeNow() }));
+    await commitOrQueue(batch, `Payslip for ${editingPayslip.employeeName}`);
+    closePayslipEdit();
+    loadPayroll();
+  } catch (error) {
+    alert("The payslip was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- Paying: net pay into Finance, tax and NSSA owed into Creditors ----------
+function openPayModal(ids) {
+  if (!canManageStock()) return;
+  payingSlips = (ids || hrPayslips.filter(s => s.status !== 'Paid').map(s => s.id))
+    .map(id => hrPayslips.find(s => s.id === id)).filter(s => s && s.status !== 'Paid');
+  if (!payingSlips.length) return;
+  const t = payrollTotals(payingSlips);
+  document.getElementById('paySlipsSummary').innerHTML =
+    `${payingSlips.length === 1 ? escapeHtml(payingSlips[0].employeeName) : payingSlips.length + ' employees'} · ${escapeHtml(periodLabel(payingSlips[0].period))}<br>` +
+    `Net pay to hand over: <b>${moneyText(t.net)}</b><br>` +
+    `Still owed afterwards: ZIMRA ${moneyText(t.paye + t.aidsLevy)} (PAYE + AIDS levy), NSSA ${moneyText(t.nssa + t.employerNssa)} (employee + employer).`;
+  const branchSel = document.getElementById('paySlipsBranch');
+  branchSel.innerHTML = `<option value="">Each employee's own branch</option>` +
+    allBranches.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n === 'HQ' ? 'HQ (head office)' : n)}</option>`).join('');
+  document.getElementById('paySlipsTender').value = 'Bank / Other';
+  document.getElementById('paySlipsBills').checked = true;
+  document.getElementById('paySlipsModal').style.display = 'flex';
+}
+
+function closePayModal() {
+  document.getElementById('paySlipsModal').style.display = 'none';
+  payingSlips = [];
+}
+
+// The 10th of the month after the pay month: when ZIMRA and NSSA expect the money
+function remitDueDate(period) {
+  const [y, m] = period.split('-').map(Number);
+  return new Date(y, m, 10, 23, 59, 59);
+}
+
+async function confirmPaySlips() {
+  if (!payingSlips.length) return;
+  const tender = document.getElementById('paySlipsTender').value;
+  const chosenBranch = document.getElementById('paySlipsBranch').value;
+  const addBills = document.getElementById('paySlipsBills').checked;
+  const branchOf = s => chosenBranch || s.branch || 'HQ';
+  const cash = tender === CASH_USD || tender === CASH_ZIG;
+  if (cash && payingSlips.some(s => branchOf(s) === 'HQ')) return alert("Cash comes out of a branch's till: choose that branch, or pay from the bank or EcoCash.");
+
+  const btn = document.getElementById('paySlipsBtn');
+  btn.disabled = true;
+  try {
+    const period = payingSlips[0].period;
+    const batch = db.batch();
+    const now = timeNow();
+    payingSlips.forEach(s => {
+      const entryRef = db.collection('finance').doc();
+      const entry = {
+        date: now, type: 'Expense', category: PAYROLL_CATEGORY, amount: roundMoney(s.net),
+        description: `Salary: ${s.employeeName} (${periodLabel(s.period)})`,
+        branch: branchOf(s), tenantId: currentTenantId(), user: loggedInUser, tender: tender, payslipId: s.id
+      };
+      if (tender === CASH_ZIG || tender === 'EcoCash') entry.rate = tenderRate(tender);
+      batch.set(entryRef, entry);
+      batch.update(db.collection('payslips').doc(s.id), {
+        status: 'Paid', paidAt: now, paidBy: loggedInUser, paidFrom: tender, financeId: entryRef.id, remitBilled: addBills
+      });
+    });
+    if (addBills) {
+      const t = payrollTotals(payingSlips);
+      const due = firebase.firestore.Timestamp.fromDate(remitDueDate(period));
+      const billDate = firebase.firestore.Timestamp.fromDate(new Date());
+      const who = payingSlips.length === 1 ? payingSlips[0].employeeName : `${payingSlips.length} employees`;
+      const bill = (supplier, total, description) => batch.set(db.collection('creditors').doc(), {
+        supplier, phone: '', reference: `Payroll ${period}`, category: 'Expense', description,
+        total: roundMoney(total), balance: roundMoney(total), paid: 0, branch: 'HQ',
+        billDate, dueDate: due, status: 'Active', tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: now
+      });
+      if (t.paye + t.aidsLevy > 0.005) bill('ZIMRA', t.paye + t.aidsLevy, `PAYE ${moneyText(t.paye)} + AIDS levy ${moneyText(t.aidsLevy)}, ${periodLabel(period)} (${who})`);
+      if (t.nssa + t.employerNssa > 0.005) bill('NSSA', t.nssa + t.employerNssa, `Employee ${moneyText(t.nssa)} + employer ${moneyText(t.employerNssa)}, ${periodLabel(period)} (${who})`);
+    }
+    const confirmed = await commitOrQueue(batch, `Salaries for ${periodLabel(period)}`);
+    const count = payingSlips.length;
+    closePayModal();
+    alert(`${count} payslip${count === 1 ? '' : 's'} marked paid and recorded in Finance as ${PAYROLL_CATEGORY}.` +
+      (addBills ? "\nWhat's owed to ZIMRA and NSSA is now in Creditors, due on the 10th of next month." : '') +
+      (confirmed ? '' : "\n\nNo internet right now: it will upload by itself when the connection is back."));
+    loadPayroll();
+  } catch (error) {
+    alert("The payment was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- One employee's payslips over time ----------
+async function openPayslipHistory(empId) {
+  const emp = hrEmployees.find(e => e.id === empId);
+  if (!emp) return;
+  document.getElementById('slipHistoryTitle').textContent = `Payslips: ${emp.name}`;
+  const body = document.getElementById('slipHistoryBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="4">Loading...</td></tr>';
+  document.getElementById('slipHistoryModal').style.display = 'flex';
+  try {
+    const snap = await db.collection('payslips').where('tenantId', '==', currentTenantId()).where('employeeId', '==', empId).get();
+    const slips = snap.docs.map(doc => Object.assign({ id: doc.id }, doc.data())).sort((a, b) => String(b.period).localeCompare(String(a.period)));
+    slips.forEach(s => { if (!hrPayslips.some(x => x.id === s.id)) hrPayslips.push(s); });
+    body.innerHTML = slips.length ? slips.map(s => `
+      <tr><td>${escapeHtml(periodLabel(s.period))}</td><td class="inv-num" data-label="Gross">${moneyText(s.gross)}</td><td class="inv-num" data-label="Net pay"><b>${moneyText(s.net)}</b></td>
+      <td data-label="Status">${s.status === 'Paid' ? 'Paid' : 'Not paid'} <button type="button" onclick="printPayslips(['${s.id}'])">Print</button></td></tr>`).join('')
+      : '<tr><td class="inv-empty" colspan="4">No payslips yet.</td></tr>';
+  } catch (error) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="4">Could not load: ${escapeHtml(error.message)}</td></tr>`;
+  }
+}
+
+// ---------- Printing ----------
+function payslipHtml(s) {
+  const shop = (currentTenant && currentTenant.businessName) || 'Steady Core POS';
+  const row = (name, amount) => `<tr><td>${escapeHtml(name)}</td><td class="num">${moneyText(amount)}</td></tr>`;
+  const earnings = (s.earnings || []).map(e => row(e.name + (e.taxable === false ? ' (not taxed)' : ''), e.amount)).join('');
+  const deductions = [['PAYE', s.paye], ['AIDS levy', s.aidsLevy], ['NSSA', s.nssa]].filter(d => d[1] > 0).map(d => row(d[0], d[1])).join('') +
+    (s.deductions || []).map(d => row(d.name, d.amount)).join('');
+  const paid = s.status === 'Paid' && s.paidAt && s.paidAt.toDate ? `Paid ${s.paidAt.toDate().toLocaleDateString()}` : (s.status === 'Paid' ? 'Paid' : 'Not yet paid');
+  return `
+    <div class="payslip">
+      <div class="quote-head">
+        <div><h1>${escapeHtml(shop)}</h1><p>${escapeHtml(s.branch || '')}</p></div>
+        <div class="quote-title"><h2>PAYSLIP</h2><p>${escapeHtml(periodLabel(s.period))}</p></div>
+      </div>
+      <table class="quote-meta">
+        <tr><td>Employee</td><td>${escapeHtml(s.employeeName)}${s.empNo ? ' (' + escapeHtml(s.empNo) + ')' : ''}</td></tr>
+        ${s.jobTitle ? `<tr><td>Job</td><td>${escapeHtml(s.jobTitle)}</td></tr>` : ''}
+        ${s.idNumber ? `<tr><td>ID number</td><td>${escapeHtml(s.idNumber)}</td></tr>` : ''}
+        ${s.nssaNumber ? `<tr><td>NSSA number</td><td>${escapeHtml(s.nssaNumber)}</td></tr>` : ''}
+        ${s.payTo ? `<tr><td>Paid to</td><td>${escapeHtml(s.payTo)}</td></tr>` : ''}
+      </table>
+      <div class="payslip-cols">
+        <table class="quote-items"><thead><tr><th>Earnings</th><th class="num">Amount</th></tr></thead><tbody>${earnings}</tbody>
+          <tfoot><tr><td>Gross pay</td><td class="num">${moneyText(s.gross)}</td></tr></tfoot></table>
+        <table class="quote-items"><thead><tr><th>Deductions</th><th class="num">Amount</th></tr></thead><tbody>${deductions || '<tr><td>None</td><td></td></tr>'}</tbody>
+          <tfoot><tr><td>Total deductions</td><td class="num">${moneyText(s.totalDeductions)}</td></tr></tfoot></table>
+      </div>
+      <p class="payslip-net">NET PAY: ${moneyText(s.net)}</p>
+      <p>Taxable income ${moneyText(s.taxable)} · Employer's NSSA ${moneyText(s.employerNssa)} (paid by the employer, not taken from pay) · ${escapeHtml(paid)}</p>
+      <p class="quote-foot">Received by: ______________________ &nbsp; Date: __________<br>Powered by Steady Core POS</p>
+    </div>`;
+}
+
+function printPayslips(ids) {
+  const slips = (ids || hrPayslips.map(s => s.id)).map(id => hrPayslips.find(s => s.id === id)).filter(Boolean);
+  if (!slips.length) return alert("There are no payslips to print.");
+  document.getElementById('print-payslip').innerHTML = slips.map(payslipHtml).join('');
+  document.body.classList.add('printing-payslip');
+  window.print();
+  document.body.classList.remove('printing-payslip');
+}
+
+function payrollTableRows() {
+  return hrPayslips.map(s => [s.employeeName, s.empNo || '', s.branch || '', s.gross, s.paye, s.aidsLevy, s.nssa, s.employerNssa, s.otherDeductions, s.net, s.status === 'Paid' ? 'Paid' : 'Not paid']
+    .map(v => typeof v === 'number' ? roundMoney(v).toFixed(2) : v));
+}
+
+function printPayrollSummary() {
+  if (!hrPayslips.length) return alert("There are no payslips for this month yet.");
+  const period = document.getElementById('payrollMonth').value || periodNow();
+  document.getElementById('payroll-print-meta').textContent =
+    `${(currentTenant && currentTenant.businessName) || ''} · Payroll ${periodLabel(period)} · Branch: ${document.getElementById('activeBranch').value} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+function downloadPayrollCSV() {
+  if (!hrPayslips.length) return alert("There are no payslips for this month yet.");
+  const period = document.getElementById('payrollMonth').value || periodNow();
+  const cell = v => { const s = String(v === null || v === undefined ? '' : v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const t = payrollTotals(hrPayslips);
+  const lines = [cell(`Payroll ${periodLabel(period)}`),
+    ['Employee', 'No.', 'Branch', 'Gross', 'PAYE', 'AIDS levy', 'NSSA (employee)', 'NSSA (employer)', 'Other deductions', 'Net pay', 'Status'].map(cell).join(',')]
+    .concat(payrollTableRows().map(r => r.map(cell).join(',')))
+    .concat([['TOTAL', '', '', t.gross, t.paye, t.aidsLevy, t.nssa, t.employerNssa, t.other, t.net, ''].map(v => typeof v === 'number' ? v.toFixed(2) : v).map(cell).join(',')]);
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `payroll-${period}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// ---------- Pay rates (Admins change them; Managers can look) ----------
+function showPayRates() {
+  const r = hrRates();
+  const admin = currentUserRole === 'Admin';
+  document.getElementById('ratesStatus').textContent = payrollRates && payrollRates.checkedBy
+    ? `Last checked and saved by ${payrollRates.checkedBy}${payrollRates.checkedAt && payrollRates.checkedAt.toDate ? ' on ' + payrollRates.checkedAt.toDate().toLocaleDateString() : ''}.`
+    : 'Not checked yet: these are starting values.';
+  renderPayeBands(r.payeBands);
+  document.getElementById('rateAids').value = r.aidsLevy;
+  document.getElementById('rateNssa').value = r.nssaRate;
+  document.getElementById('rateNssaEmployer').value = r.employerNssaRate;
+  document.getElementById('rateNssaCeiling').value = r.nssaCeiling;
+  document.getElementById('rateNssaBeforeTax').checked = !!r.nssaBeforeTax;
+  document.querySelectorAll('#hr-rates input, #hr-rates button.rates-edit').forEach(el => { el.disabled = !admin; });
+  document.getElementById('ratesAdminOnly').style.display = admin ? 'none' : '';
+}
+
+function renderPayeBands(bands) {
+  let from = 0;
+  document.getElementById('payeBands').innerHTML = (bands || []).map((b, i) => {
+    const last = i === bands.length - 1;
+    const html = `<tr data-i="${i}">
+      <td>${moneyText(from)}</td>
+      <td>${last ? '<span>and above</span><input type="hidden" class="band-to" value="">'
+        : `<input type="number" class="band-to" min="0" step="0.01" value="${b.upTo === null ? '' : Number(b.upTo)}">`}</td>
+      <td><input type="number" class="band-rate" min="0" max="100" step="0.01" value="${Number(b.rate) || 0}"> %</td>
+      <td>${bands.length > 1 ? `<button type="button" class="pos-back-btn rates-edit" aria-label="Remove band" onclick="removePayeBand(${i})">✕</button>` : ''}</td>
+    </tr>`;
+    from = Number(b.upTo) || from;
+    return html;
+  }).join('');
+}
+
+function readPayeBands() {
+  const rows = Array.from(document.querySelectorAll('#payeBands tr'));
+  return rows.map((row, i) => ({
+    upTo: i === rows.length - 1 ? null : roundMoney(Number(row.querySelector('.band-to').value)),
+    rate: Number(row.querySelector('.band-rate').value) || 0
+  }));
+}
+
+function addPayeBand() {
+  const bands = readPayeBands();
+  const lastTo = bands.length > 1 ? bands[bands.length - 2].upTo : 0;
+  bands.splice(bands.length - 1, 0, { upTo: roundMoney((Number(lastTo) || 0) + 1000), rate: bands[bands.length - 1].rate });
+  renderPayeBands(bands);
+}
+
+function removePayeBand(index) {
+  const bands = readPayeBands();
+  bands.splice(index, 1);
+  if (bands.length) bands[bands.length - 1].upTo = null;
+  renderPayeBands(bands);
+}
+
+function resetPayRates() {
+  if (!confirm("Put back the starting values? Nothing is saved until you press Save.")) return;
+  const keep = payrollRates;
+  payrollRates = null;
+  showPayRates();
+  payrollRates = keep;
+}
+
+async function savePayRates() {
+  if (currentUserRole !== 'Admin') return alert("Only an Admin can change the pay rates.");
+  const bands = readPayeBands();
+  for (let i = 0; i < bands.length - 1; i++) {
+    const prev = i ? bands[i - 1].upTo : 0;
+    if (!(bands[i].upTo > prev)) return alert("Each tax band must end above where it starts. Check the 'Up to' amounts.");
+  }
+  if (bands.some(b => b.rate < 0 || b.rate > 100)) return alert("Tax rates must be between 0 and 100%.");
+  const num = id => Number(document.getElementById(id).value);
+  const rates = {
+    payeBands: bands, aidsLevy: num('rateAids'), nssaRate: num('rateNssa'), employerNssaRate: num('rateNssaEmployer'),
+    nssaCeiling: roundMoney(num('rateNssaCeiling')), nssaBeforeTax: document.getElementById('rateNssaBeforeTax').checked
+  };
+  if ([rates.aidsLevy, rates.nssaRate, rates.employerNssaRate].some(v => !(v >= 0 && v <= 100))) return alert("Percentages must be between 0 and 100.");
+  if (!(rates.nssaCeiling >= 0)) return alert("Enter the NSSA ceiling as 0 or more (0 = no limit).");
+  try {
+    await db.collection('settings').doc('payroll_' + currentTenantId())
+      .set(Object.assign(rates, { tenantId: currentTenantId(), checkedBy: loggedInUser, checkedAt: timeNow() }));
+    await loadPayrollRates();
+    showPayRates();
+    alert("Pay rates saved. New payslips use them. Payslips already made keep their amounts until you edit them.");
+  } catch (error) {
+    alert("The pay rates were not saved: " + error.message);
+  }
 }
