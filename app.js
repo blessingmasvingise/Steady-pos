@@ -114,6 +114,8 @@ firebase.auth().onAuthStateChanged(async (user) => {
 
     // 1. Fetch system data securely using the confirmed UID
     await initializeSystemData(user.uid);
+    watchEarlierSaves(); // saves left from before the app was closed
+    updateNetworkStatus();
     
     // 2. Open the app, unless this till is in PIN mode: then refreshing the page must not skip the PIN
     if (isPinLocked()) showPinScreen();
@@ -362,7 +364,10 @@ function recheckShopAccess() {
 }
 
 // Fully signs the shop account out of this device (the normal Log Out only locks the till)
-async function signOutShopAccount() {
+async function signOutShopAccount(force) {
+  // Saves still on this device only upload while this shop account is signed in here
+  const waiting = force === true ? [] : connectionState().waiting;
+  if (waiting.length && !confirm(`${waiting.length} save${waiting.length === 1 ? ' has' : 's have'} not uploaded yet (${waiting.slice(0, 3).map(p => p.label).join(', ')}${waiting.length > 3 ? '...' : ''}).\n\nIf you sign the shop out now, they stay stuck on this device until the same shop signs in here again. Connect to the internet and wait for "waiting to upload" to go away first.\n\nSign out anyway?`)) return;
   if (stopTenantListener) { stopTenantListener(); stopTenantListener = null; }
   if (stopThisTillWatch) { stopThisTillWatch(); stopThisTillWatch = null; }
   accessCheck = null;
@@ -778,39 +783,95 @@ async function billShowClaim() {
   }
 }
 
-function updateNetworkStatus() {
-  const statusEl = document.getElementById('network-status');
-  const syncBtn = document.getElementById('syncBtn');
-  if (!statusEl || !syncBtn) return; 
+// ---------- Saves waiting to upload, and the connection badge ----------
+// Every save made through commitOrQueue is noted on this device until the server confirms it, so
+// staff can see what is still waiting. The saves themselves are kept by Firestore on the device and
+// survive closing the app; they are lost only if the browser's data is cleared before they upload.
+const PENDING_KEY = 'scPendingSaves';
+const WEAK_AFTER_MS = 20000; // a save still waiting this long while "online" means the connection is weak
 
-  if (navigator.onLine) {
-    statusEl.innerHTML = '🟢 Online';
-    statusEl.style.background = '#d1fae5';
-    statusEl.style.color = '#10b981';
-    if (offlineQueue.length > 0) syncBtn.style.display = 'block';
-    
-    // Restore the 'Back to Google' button when connection returns
-    if(document.getElementById('btnBackToGoogle')) {
-      document.getElementById('btnBackToGoogle').style.display = 'block';
-    }
-  } else {
-    statusEl.innerHTML = '🔴 OFFLINE MODE';
-    statusEl.style.background = '#fee2e2';
-    statusEl.style.color = '#ef4444';
-    syncBtn.style.display = 'none';
-    
-    // ⚡ ZIM-PROOF: Force PIN UI and hide Google auth when offline
-    if (typeof toggleLoginView === 'function') {
-      toggleLoginView('pin'); 
-    }
-    if(document.getElementById('btnBackToGoogle')) {
-      document.getElementById('btnBackToGoogle').style.display = 'none';
-    }
-  }
-  
-  const countEl = document.getElementById('offline-count');
-  if (countEl) countEl.innerText = offlineQueue.length;
+function pendingSaves() {
+  try { return JSON.parse(localStorage.getItem(PENDING_KEY)) || []; } catch (e) { return []; }
 }
+
+function setPendingSaves(list) {
+  localStorage.setItem(PENDING_KEY, JSON.stringify(list));
+  updateNetworkStatus();
+}
+
+function notePendingSave(label) {
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  setPendingSaves(pendingSaves().concat([{ id, label: String(label), at: Date.now(), tenant: currentTenantId() }]));
+  return id;
+}
+
+function clearPendingSave(id) {
+  setPendingSaves(pendingSaves().filter(p => p.id !== id));
+}
+
+// Saves noted before the app was closed: Firestore still holds them, and says when they have all gone up
+let pendingCheckRunning = false;
+function watchEarlierSaves() {
+  const before = Date.now();
+  if (pendingCheckRunning || !pendingSaves().some(p => p.at <= before)) return;
+  pendingCheckRunning = true;
+  db.waitForPendingWrites()
+    .then(() => setPendingSaves(pendingSaves().filter(p => p.at > before)))
+    .catch(e => console.warn('Could not check the waiting saves:', e.message))
+    .finally(() => { pendingCheckRunning = false; });
+}
+
+function connectionState() {
+  const waiting = pendingSaves().filter(p => !p.tenant || p.tenant === currentTenantId());
+  if (!navigator.onLine) return { kind: 'offline', waiting };
+  if (waiting.some(p => Date.now() - p.at > WEAK_AFTER_MS)) return { kind: 'weak', waiting };
+  return { kind: 'online', waiting };
+}
+
+let lastConnectionKind = null; // the PIN screen is forced only when the connection goes away, not on every refresh
+function updateNetworkStatus() {
+  const { kind, waiting } = connectionState();
+  const statusEl = document.getElementById('network-status');
+  if (statusEl) {
+    const look = {
+      online: ['🟢 Online', '#d1fae5', '#047857'],
+      weak: ['🟠 Weak connection: saving on this device', '#ffedd5', '#c2410c'],
+      offline: ['🔴 OFFLINE: saving on this device', '#fee2e2', '#b91c1c']
+    }[kind];
+    statusEl.textContent = look[0];
+    statusEl.style.background = look[1];
+    statusEl.style.color = look[2];
+  }
+  const n = waiting.length;
+  const text = n ? `⏳ ${n} waiting to upload` : '';
+  document.querySelectorAll('.upload-status').forEach(el => {
+    el.textContent = text;
+    el.style.display = n ? '' : 'none';
+    el.classList.toggle('upload-stuck', kind !== 'online');
+  });
+
+  const wasOffline = lastConnectionKind === 'offline';
+  lastConnectionKind = kind;
+  if (kind === 'offline' && !wasOffline) {
+    // ⚡ ZIM-PROOF: Force PIN UI and hide Google auth when offline
+    if (typeof toggleLoginView === 'function') toggleLoginView('pin');
+    if (document.getElementById('btnBackToGoogle')) document.getElementById('btnBackToGoogle').style.display = 'none';
+  } else if (kind !== 'offline' && document.getElementById('btnBackToGoogle')) {
+    document.getElementById('btnBackToGoogle').style.display = 'block';
+  }
+}
+
+function showPendingSaves() {
+  const { kind, waiting } = connectionState();
+  if (!waiting.length) return alert("✅ Everything has been uploaded.");
+  const list = waiting.slice(-15).map(p => `• ${p.label} (${new Date(p.at).toLocaleString()})`).join('\n');
+  alert(`${waiting.length} save${waiting.length === 1 ? ' is' : 's are'} on this device, waiting to upload:\n\n${list}` +
+    (waiting.length > 15 ? `\n...and ${waiting.length - 15} more` : '') +
+    `\n\n${kind === 'online' ? 'Uploading now.' : 'They go up by themselves when the internet is back.'} Keep using this device, and don't clear its browser data or uninstall the app until they have.`);
+}
+
+window.addEventListener('online', () => setTimeout(watchEarlierSaves, 2000));
+setInterval(updateNetworkStatus, 5000);
 
 // ==========================================
 // AUTHENTICATION & MASTER VIEW LOGIC
@@ -1407,7 +1468,7 @@ function watchThisTill() {
     if (doc.metadata.fromCache) return; // only trust the server's answer
     if (!doc.exists) {
       alert("This device has been removed from the shop's tills, so it has been signed out.\n\nTo use it again, ask the shop owner for a new link code.");
-      signOutShopAccount();
+      signOutShopAccount(true);
       return;
     }
     if (!noted && navigator.onLine) {
@@ -2976,7 +3037,9 @@ function cartSummary(cart) {
 // Returns true if the server confirmed the save, false if it is waiting on this device to upload.
 async function commitOrQueue(batch, label) {
   let stoppedWaiting = false;
-  const saved = batch.commit().then(() => true, error => {
+  const pendingId = notePendingSave(label);
+  const saved = batch.commit().then(() => { clearPendingSave(pendingId); return true; }, error => {
+    clearPendingSave(pendingId);
     if (!stoppedWaiting) throw error;
     console.error("Upload rejected for", label, error);
     alert(`${label} could not be uploaded and was NOT recorded: ${error.message}\n\nPlease write it down and enter it again.`);

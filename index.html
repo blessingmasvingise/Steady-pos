@@ -484,6 +484,7 @@
         </select>
       </div>
 
+      <button type="button" class="upload-status upload-status-side" onclick="showPendingSaves()" style="display: none;"></button>
       <div class="nav-item active" id="nav-dashboard" onclick="switchView('dashboard')">Dashboard</div>
       <div class="nav-item" id="nav-pos" onclick="switchView('pos')">🛒 Point of Sale</div>
       <div class="nav-item" id="nav-quotes" onclick="switchView('quotes')">📝 Quotations</div>
@@ -1600,7 +1601,7 @@
 
           <div style="display: flex; gap: 10px; align-items: center;">
             <span id="network-status" style="padding: 5px 10px; border-radius: 4px; font-weight: bold; background: #d1fae5; color: #047857;">🟢 Online</span>
-            <button class="btn-primary" id="syncBtn" onclick="syncOfflineSales()" style="display: none; background-color: #f59e0b;">🔄 Sync Offline (<span id="offline-count">0</span>)</button>
+            <button type="button" class="upload-status" onclick="showPendingSaves()" style="display: none;"></button>
             <span id="shiftStatus" class="shift-status" aria-live="polite"></span>
             <button class="btn-primary" id="posOpenShiftBtn" onclick="openOpenShift()" style="background-color: #10b981;">🔓 Open Shift</button>
             <button class="btn-primary" onclick="openCloseShift()" style="background-color: #3b82f6;">🧾 Close Shift</button>

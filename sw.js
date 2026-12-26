@@ -4,7 +4,7 @@
 
 // ⚡ THE RELEASE TRAIN: When you push updates between the 16th and 20th, 
 // simply change this version number (e.g., 'v3.1') to force client phones to download the new code.
-const CACHE_NAME = 'steady-core-pos-cache-v35';
+const CACHE_NAME = 'steady-core-pos-cache-v36';
 
 // The files we want to save permanently to the phone's memory
 const ASSETS_TO_CACHE = [
@@ -60,21 +60,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // The app's own files (pages, app.js, styles): always the newest copy when online, so an
-  // upload shows up on the next reload. The saved copy is only used when there is no internet.
+  // The app's own files (pages, app.js, styles): the newest copy when the internet answers quickly,
+  // so an upload shows up on the next reload. If it takes longer than NETWORK_WAIT_MS (weak signal) or
+  // fails, the saved copy is used, and the newer one is saved for next time when it arrives.
   if (new URL(event.request.url).origin === self.location.origin) {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return response;
-        })
-        .catch(() => caches.match(event.request)
-          .then((cached) => cached || (event.request.mode === 'navigate' ? caches.match('/index.html') : undefined)))
-    );
+    event.respondWith(fromNetworkOrCache(event));
     return;
   }
 
@@ -84,3 +74,42 @@ self.addEventListener('fetch', (event) => {
       .then((cachedResponse) => cachedResponse || fetch(event.request))
   );
 });
+
+const NETWORK_WAIT_MS = 3000;
+
+function savedCopy(request) {
+  return caches.match(request)
+    .then((cached) => cached || (request.mode === 'navigate' ? caches.match('/index.html') : undefined));
+}
+
+function fromNetworkOrCache(event) {
+  const request = event.request;
+  const network = fetch(request).then((response) => {
+    if (response.ok) {
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)));
+    }
+    return response;
+  });
+  event.waitUntil(network.catch(() => {})); // let a slow download finish and be saved
+
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const useSaved = () => savedCopy(request).then((cached) => {
+      if (done) return;
+      if (cached) { done = true; resolve(cached); }
+    });
+    const timer = setTimeout(useSaved, NETWORK_WAIT_MS);
+    network.then((response) => {
+      clearTimeout(timer);
+      if (!done) { done = true; resolve(response); }
+    }, () => {
+      clearTimeout(timer);
+      savedCopy(request).then((cached) => {
+        if (done) return;
+        done = true;
+        if (cached) resolve(cached); else reject(new Error('offline and not saved'));
+      });
+    });
+  });
+}
