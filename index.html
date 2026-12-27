@@ -849,7 +849,7 @@
             <button type="button" data-range="0,0" onclick="setReportRange(0, 0)">Today</button>
             <button type="button" data-range="6,0" onclick="setReportRange(6, 0)">Last 7 days</button>
             <button type="button" data-range="29,0" onclick="setReportRange(29, 0)">Last 30 days</button>
-            <button type="button" onclick="setReportMonth()">This month</button>
+            <button type="button" id="repMonthBtn" onclick="setReportMonth()">This month</button>
           </div>
           <div class="hist-dates">
             <label>From <input type="date" id="repStartDate" onchange="loadReport()"></label>
@@ -2139,6 +2139,28 @@
               <tbody id="saRows"><tr><td colspan="7" class="sa-empty">Loading clients…</td></tr></tbody>
             </table>
           </div>
+          <!-- Every plan payment received: Paynow, EcoCash and recorded by hand (app.js → PAYMENTS RECEIVED) -->
+          <div id="saPaymentsWrap" style="margin-top: 26px;">
+            <h3 style="color: var(--sc-navy); margin-bottom: 10px;">💰 Payments received</h3>
+            <div class="sa-toolbar">
+              <input type="text" id="saPaySearch" placeholder="Search shop, reference or method…" oninput="saRenderPayments()" aria-label="Search payments">
+              <div id="saPayChips" style="display: flex; gap: 6px; flex-wrap: wrap;">
+                <button class="sa-chip" data-range="month" aria-pressed="true" onclick="saSetPayRange('month')">This month</button>
+                <button class="sa-chip" data-range="lastmonth" aria-pressed="false" onclick="saSetPayRange('lastmonth')">Last month</button>
+                <button class="sa-chip" data-range="30" aria-pressed="false" onclick="saSetPayRange('30')">Last 30 days</button>
+                <button class="sa-chip" data-range="year" aria-pressed="false" onclick="saSetPayRange('year')">This year</button>
+                <button class="sa-chip" data-range="all" aria-pressed="false" onclick="saSetPayRange('all')">All</button>
+              </div>
+              <button class="sa-btn" onclick="saDownloadPayments()">⬇ Excel CSV</button>
+            </div>
+            <p style="margin: 0 0 10px; color: #374151;"><b id="saPayCount">0</b> payment(s), total <b id="saPayTotal">$0.00</b></p>
+            <div class="table-scroll-container" style="max-height: none; border: 1px solid #e2e8f0; border-radius: 12px;">
+              <table>
+                <thead><tr><th>Paid on</th><th>Shop</th><th>Plan</th><th>Amount</th><th>How</th><th>Period paid for</th><th>Confirmed by</th></tr></thead>
+                <tbody id="saPayRows"><tr><td colspan="7" class="sa-empty">Loading payments…</td></tr></tbody>
+              </table>
+            </div>
+          </div>
         </div>
 
         <!-- Edit a client -->
@@ -2176,6 +2198,44 @@
             <div class="sa-buttons">
               <button type="button" class="sa-cancel" onclick="this.closest('dialog').close()">Cancel</button>
               <button type="submit" class="btn-primary" id="saEditSave">Save</button>
+            </div>
+          </form>
+        </dialog>
+
+        <!-- Record a payment received outside the app -->
+        <dialog class="sa-dialog" id="saRecordDialog">
+          <form onsubmit="saSaveRecord(event)">
+            <h3 id="saRecTitle">Record a payment</h3>
+            <p class="sa-sub" id="saRecSub"></p>
+            <div class="sa-grid">
+              <div>
+                <label for="saRecPlan">Plan</label>
+                <select id="saRecPlan" onchange="saRecordPlanChanged()">
+                  <option value="starter">Starter: $10 / branch</option>
+                  <option value="business">Business: $18 / branch</option>
+                  <option value="pro">Pro: $25 / branch</option>
+                </select>
+              </div>
+              <div><label for="saRecBranches">Branches</label><input type="number" id="saRecBranches" min="1" max="50" step="1" oninput="saRecordPlanChanged()"></div>
+              <div><label for="saRecAmount">Amount received (USD)</label><input type="number" id="saRecAmount" min="0.01" step="0.01" required></div>
+              <div>
+                <label for="saRecMethod">How it was paid</label>
+                <select id="saRecMethod">
+                  <option value="cash">Cash</option>
+                  <option value="bank">Bank transfer</option>
+                  <option value="ecocash">EcoCash</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+              <div><label for="saRecPaidOn">Paid on</label><input type="date" id="saRecPaidOn" required></div>
+              <div><label for="saRecUntil">Plan runs until</label><input type="date" id="saRecUntil" required></div>
+              <div class="sa-full"><label for="saRecReference">Reference (receipt or transaction number, optional)</label><input type="text" id="saRecReference" maxlength="60"></div>
+              <div class="sa-full"><label for="saRecNote">Note (optional, not shown to the shop)</label><input type="text" id="saRecNote" maxlength="200"></div>
+            </div>
+            <p class="sa-msg" id="saRecMsg" role="alert"></p>
+            <div class="sa-buttons">
+              <button type="button" class="sa-cancel" onclick="this.closest('dialog').close()">Cancel</button>
+              <button type="submit" class="btn-primary" id="saRecSave">Save payment</button>
             </div>
           </form>
         </dialog>

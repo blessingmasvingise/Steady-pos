@@ -3406,6 +3406,7 @@ function markDateRange(prefix, buttonsId) {
   const start = document.getElementById(prefix + 'StartDate').value;
   const end = document.getElementById(prefix + 'EndDate').value;
   document.querySelectorAll(`#${buttonsId} button`).forEach(btn => {
+    if (!btn.dataset.range) return; // e.g. "This month": highlighted by its own screen
     const [from, to] = btn.dataset.range.split(',').map(daysAgo);
     btn.setAttribute('aria-pressed', from === start && to === end);
   });
@@ -5922,6 +5923,7 @@ function refreshSuperAdminNav() {
   if (saStopListener) { saStopListener(); saStopListener = null; }
   if (saStopClaims) { saStopClaims(); saStopClaims = null; }
   if (saStopReview) { saStopReview(); saStopReview = null; }
+  if (typeof saStopPayments === 'function') saStopPayments();
   document.getElementById('view-superadmin').style.display = 'none';
   nav.classList.remove('active');
   nav.style.display = canOpenSuperAdmin() ? 'block' : 'none';
@@ -5959,6 +5961,7 @@ function openSuperAdmin() {
     saReview = snap.docs.map(d => Object.assign({ id: d.id }, d.data()));
     saRenderClaims();
   }, err => console.warn('Could not load Paynow payments:', err.message));
+  saWatchPayments(); // every payment received, with the period it paid for
 }
 
 // On a staff PIN: check the super admin email's password with Firebase before opening
@@ -6093,6 +6096,7 @@ function saRender() {
     if (t.status === 'pending') actions += `<button class="sa-btn go" onclick="saAction('approve','${id}')">Approve</button>`;
     if (t.status === 'suspended') actions += `<button class="sa-btn go" onclick="saAction('reactivate','${id}')">Reactivate</button>`;
     if (t.status === 'active') actions += `<button class="sa-btn stop" onclick="saAction('suspend','${id}')">Suspend</button>`;
+    if (!t.billingExempt) actions += `<button class="sa-btn go" onclick="saOpenRecord('${id}')">Record payment</button><button class="sa-btn" onclick="saShowShopPayments('${id}')">Payments</button>`;
     actions += `<button class="sa-btn" onclick="saOpenEdit('${id}')">Edit</button>`;
 
     const late = saIsOverdue(t);
@@ -6103,12 +6107,13 @@ function saRender() {
       <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
       <td><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
       <td>${escapeHtml(planLabel(t))}</td>
-      <td class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}</td>
+      <td class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}<div class="sa-meta" data-last-paid="${id}"></div></td>
       <td>${saFmtDate(t.createdAt)}</td>
       <td>${saFmtAgo(t.lastSeenAt)}</td>
       <td class="sa-actions">${actions}</td>
     </tr>`;
   }).join('');
+  saRenderLastPaid();
 }
 
 async function saAction(action, id) {
@@ -6354,7 +6359,7 @@ async function saConfirmClaim(id) {
   const update = Object.assign({ plan: c.plan, branchesPaid: c.branches, paidUntil, lastPaymentAt: firebase.firestore.FieldValue.serverTimestamp(), lastPaymentId: 'ecocash:' + id }, saStamp());
   if (t.status === 'pending') update.status = 'active';
   batch.update(db.collection('tenants').doc(t.id), update);
-  batch.update(db.collection('paymentClaims').doc(id), { status: 'confirmed', paidUntil, confirmedAt: firebase.firestore.FieldValue.serverTimestamp(), confirmedBy: saMe() });
+  batch.update(db.collection('paymentClaims').doc(id), { status: 'confirmed', method: 'ecocash', paidFrom: firebase.firestore.Timestamp.now(), paidUntil, confirmedAt: firebase.firestore.FieldValue.serverTimestamp(), confirmedBy: saMe() });
   try { await batch.commit(); } catch (e) { alert("Could not save: " + e.message); }
 }
 
@@ -6736,9 +6741,15 @@ async function loadReport() {
   const out = document.getElementById('reportOutput');
   showLoadError('reportError', null);
   out.innerHTML = '<p class="inv-empty">Working out the report...</p>';
-  markDateRange('rep', 'repRanges');
   reportTables = [];
   try {
+    markDateRange('rep', 'repRanges');
+    const monthBtn = document.getElementById('repMonthBtn');
+    if (monthBtn) {
+      const now = new Date();
+      monthBtn.setAttribute('aria-pressed', String(document.getElementById('repStartDate').value === toDateInput(new Date(now.getFullYear(), now.getMonth(), 1))
+        && document.getElementById('repEndDate').value === toDateInput(now)));
+    }
     const branch = document.getElementById('activeBranch').value;
     const html = await REPORT_BUILDERS[key](key === 'branches' ? 'HQ' : branch, reportDates());
     if (loadId !== reportLoadId) return;
@@ -8107,4 +8118,218 @@ function printLeave() {
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
+}
+
+// ==========================================
+// SUPER ADMIN → PAYMENTS RECEIVED: every plan payment, who paid, how much and the period it covers
+// ==========================================
+// Paynow payments (payments, status 'paid'), EcoCash payments confirmed here and payments recorded
+// by hand (paymentClaims, status 'confirmed'). A payment covers its shop from the day it was paid
+// (paidFrom; older records use the day it was paid or confirmed) until the paidUntil it set.
+let saPaid = [];          // Paynow, paid
+let saConfirmed = [];     // EcoCash and by hand, confirmed
+let saStopPaid = null;
+let saStopConfirmed = null;
+let saPayRange = 'month';
+let saRecordingId = null;
+
+const SA_METHODS = { paynow: 'Paynow', ecocash: 'EcoCash', cash: 'Cash', bank: 'Bank transfer', other: 'Other' };
+
+function saWatchPayments() {
+  if (!saStopPaid) {
+    saStopPaid = db.collection('payments').where('status', '==', 'paid').onSnapshot(snap => {
+      saPaid = snap.docs.map(d => Object.assign({ id: d.id }, d.data({ serverTimestamps: 'estimate' })));
+      saRenderPayments();
+    }, err => { saStopPaid = null; saPaymentsError(err); });
+  }
+  if (!saStopConfirmed) {
+    saStopConfirmed = db.collection('paymentClaims').where('status', '==', 'confirmed').onSnapshot(snap => {
+      saConfirmed = snap.docs.map(d => Object.assign({ id: d.id }, d.data({ serverTimestamps: 'estimate' })));
+      saRenderPayments();
+    }, err => { saStopConfirmed = null; saPaymentsError(err); });
+  }
+}
+
+function saStopPayments() {
+  if (saStopPaid) { saStopPaid(); saStopPaid = null; }
+  if (saStopConfirmed) { saStopConfirmed(); saStopConfirmed = null; }
+}
+
+function saPaymentsError(err) {
+  document.getElementById('saPayRows').innerHTML = `<tr><td colspan="7" class="sa-empty">Could not load the payments: ${escapeHtml(err.message)}</td></tr>`;
+}
+
+// One list, whatever the payment came through
+function saAllPayments() {
+  const paynow = saPaid.map(p => ({
+    id: 'paynow:' + p.id, tenantId: p.tenantId, businessName: p.businessName, plan: p.plan, branches: p.branches,
+    amount: Number(p.amount) || 0, method: 'paynow', reference: p.paynowReference || p.reference || '',
+    paidOn: saDate(p.paidAt) || saDate(p.createdAt), from: saDate(p.paidFrom) || saDate(p.paidAt) || saDate(p.createdAt),
+    until: saDate(p.paidUntil), by: 'Paynow (automatic)'
+  }));
+  const claims = saConfirmed.map(c => ({
+    id: 'claim:' + c.id, tenantId: c.tenantId, businessName: c.businessName || c.email, plan: c.plan, branches: c.branches,
+    amount: Number(c.amount) || 0, method: c.method || 'ecocash', reference: c.ecocashReference || c.reference || '',
+    paidOn: saDate(c.paidOn) || saDate(c.confirmedAt) || saDate(c.createdAt),
+    from: saDate(c.paidFrom) || saDate(c.confirmedAt) || saDate(c.createdAt),
+    until: saDate(c.paidUntil), by: c.confirmedBy || '', note: c.note || ''
+  }));
+  return paynow.concat(claims).sort((a, b) => (b.paidOn || 0) - (a.paidOn || 0));
+}
+
+function saPayRangeStart() {
+  const now = new Date();
+  if (saPayRange === 'month') return new Date(now.getFullYear(), now.getMonth(), 1);
+  if (saPayRange === 'lastmonth') return new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  if (saPayRange === '30') return new Date(now.getTime() - 30 * DAY_MS);
+  if (saPayRange === 'year') return new Date(now.getFullYear(), 0, 1);
+  return null;
+}
+
+function saPayRangeEnd() {
+  const now = new Date();
+  return saPayRange === 'lastmonth' ? new Date(now.getFullYear(), now.getMonth(), 1) : null;
+}
+
+function saSetPayRange(range) {
+  saPayRange = range;
+  document.querySelectorAll('#saPayChips .sa-chip').forEach(c => c.setAttribute('aria-pressed', String(c.dataset.range === range)));
+  saRenderPayments();
+}
+
+function saShownPayments() {
+  const start = saPayRangeStart();
+  const end = saPayRangeEnd();
+  const search = document.getElementById('saPaySearch').value.trim().toLowerCase();
+  return saAllPayments().filter(p => (!start || (p.paidOn && p.paidOn >= start)) && (!end || (p.paidOn && p.paidOn < end))
+    && (!search || [p.businessName, p.reference, SA_METHODS[p.method], p.by, p.tenantId].some(v => String(v || '').toLowerCase().includes(search))));
+}
+
+function saLastPayment(tenantId) {
+  return saAllPayments().find(p => p.tenantId === tenantId) || null;
+}
+
+function saRenderPayments() {
+  const rows = saShownPayments();
+  const total = rows.reduce((s, p) => s + p.amount, 0);
+  document.getElementById('saPayCount').textContent = rows.length;
+  document.getElementById('saPayTotal').textContent = money(total);
+  document.getElementById('saPayRows').innerHTML = rows.length ? rows.map(p => {
+    const plan = STEADY_PLANS[p.plan];
+    return `<tr>
+      <td>${p.paidOn ? saFmtDate(p.paidOn) : '—'}</td>
+      <td><div class="sa-name">${escapeHtml(p.businessName || p.tenantId)}</div></td>
+      <td>${escapeHtml(plan ? plan.name : p.plan || '')} × ${Number(p.branches) || 1}</td>
+      <td><b>${money(p.amount)}</b></td>
+      <td>${escapeHtml(SA_METHODS[p.method] || p.method)}${p.reference ? `<div class="sa-meta">${escapeHtml(p.reference)}</div>` : ''}</td>
+      <td><b>${p.from ? saFmtDate(p.from) : '—'}</b> to <b>${p.until ? saFmtDate(p.until) : '—'}</b></td>
+      <td><div class="sa-meta">${escapeHtml(p.by)}</div>${p.note ? `<div class="sa-meta">📝 ${escapeHtml(p.note)}</div>` : ''}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="7" class="sa-empty">No payments in this period.</td></tr>';
+  if (document.getElementById('saRows') && saTenants.length) saRenderLastPaid();
+}
+
+// The shop list shows each shop's latest payment under "Paid until"
+function saRenderLastPaid() {
+  document.querySelectorAll('#saRows [data-last-paid]').forEach(el => {
+    const p = saLastPayment(el.getAttribute('data-last-paid'));
+    el.textContent = p ? `Last paid ${money(p.amount)} on ${saFmtDate(p.paidOn)}` : '';
+  });
+}
+
+function saShowShopPayments(id) {
+  const t = saTenants.find(x => x.id === id);
+  if (!t) return;
+  document.getElementById('saPaySearch').value = t.businessName || t.email || id;
+  saSetPayRange('all');
+  document.getElementById('saPaymentsWrap').scrollIntoView({ behavior: 'smooth' });
+}
+
+function saDownloadPayments() {
+  const rows = saShownPayments();
+  if (!rows.length) return alert("No payments to download in this period.");
+  const cell = v => { const s = String(v === null || v === undefined ? '' : v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const day = d => (d ? saDateInput(d) : '');
+  const lines = [['Paid on', 'Shop', 'Plan', 'Branches', 'Amount (USD)', 'Method', 'Reference', 'Covers from', 'Covers until', 'Confirmed by', 'Note'].join(',')]
+    .concat(rows.map(p => [day(p.paidOn), p.businessName, (STEADY_PLANS[p.plan] || {}).name || p.plan, p.branches, p.amount.toFixed(2),
+      SA_METHODS[p.method] || p.method, p.reference, day(p.from), day(p.until), p.by, p.note || ''].map(cell).join(',')));
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `steady-core-payments-${saDateInput(new Date())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// ---------- Recording a payment received outside the app (cash, bank, EcoCash seen directly) ----------
+function saOpenRecord(id) {
+  const t = saTenants.find(x => x.id === id);
+  if (!t) return;
+  saRecordingId = id;
+  document.getElementById('saRecTitle').textContent = `Record a payment: ${t.businessName || t.email}`;
+  document.getElementById('saRecSub').textContent = `Now: ${planLabel(t)}, paid until ${saFmtDate(t.paidUntil)}. The shop is switched onto the plan as soon as you save.`;
+  document.getElementById('saRecPlan').value = STEADY_PLANS[t.plan] ? t.plan : 'business';
+  document.getElementById('saRecBranches').value = Math.max(1, Number(t.branchesPaid) || 1);
+  document.getElementById('saRecMethod').value = 'cash';
+  document.getElementById('saRecReference').value = '';
+  document.getElementById('saRecNote').value = '';
+  document.getElementById('saRecPaidOn').value = saDateInput(new Date());
+  document.getElementById('saRecMsg').textContent = '';
+  saRecordPlanChanged();
+  document.getElementById('saRecordDialog').showModal();
+}
+
+// Price and paid-until follow the plan and branches, the same way the app's own payments work them out
+function saRecordPlanChanged() {
+  const t = saTenants.find(x => x.id === saRecordingId);
+  const plan = document.getElementById('saRecPlan').value;
+  const branches = Math.min(50, Math.max(1, Math.round(Number(document.getElementById('saRecBranches').value) || 1)));
+  if (!STEADY_PLANS[plan]) return;
+  document.getElementById('saRecAmount').value = (STEADY_PLANS[plan].price * branches).toFixed(2);
+  document.getElementById('saRecUntil').value = saDateInput(previewPaidUntil(t, plan, branches));
+}
+
+async function saSaveRecord(event) {
+  event.preventDefault();
+  const t = saTenants.find(x => x.id === saRecordingId);
+  const msg = document.getElementById('saRecMsg');
+  if (!t) return;
+  const plan = document.getElementById('saRecPlan').value;
+  const branches = Math.round(Number(document.getElementById('saRecBranches').value));
+  const amount = Math.round(Number(document.getElementById('saRecAmount').value) * 100) / 100;
+  const method = document.getElementById('saRecMethod').value;
+  const paidOnText = document.getElementById('saRecPaidOn').value;
+  const untilText = document.getElementById('saRecUntil').value;
+  if (!STEADY_PLANS[plan]) { msg.textContent = 'Choose the plan.'; return; }
+  if (!(branches >= 1 && branches <= 50)) { msg.textContent = 'Branches must be between 1 and 50.'; return; }
+  if (!(amount > 0)) { msg.textContent = 'Enter the amount received.'; return; }
+  if (!paidOnText || !untilText) { msg.textContent = 'Enter the day it was paid and the day the plan runs until.'; return; }
+  if (untilText <= paidOnText) { msg.textContent = 'The plan must run until a day after it was paid.'; return; }
+  const [y, m, d] = paidOnText.split('-').map(Number);
+  const paidOn = firebase.firestore.Timestamp.fromDate(new Date(y, m - 1, d, 12, 0, 0));
+  const paidUntil = saTimestamp(untilText);
+  const btn = document.getElementById('saRecSave');
+  btn.disabled = true;
+  try {
+    const ref = db.collection('paymentClaims').doc();
+    const batch = db.batch();
+    batch.set(ref, {
+      tenantId: t.id, businessName: t.businessName || '', email: t.email || '', plan, branches, amount, method,
+      reference: document.getElementById('saRecReference').value.trim().slice(0, 60),
+      note: document.getElementById('saRecNote').value.trim().slice(0, 200),
+      status: 'confirmed', manual: true, paidOn, paidFrom: paidOn, paidUntil,
+      createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+      confirmedAt: firebase.firestore.FieldValue.serverTimestamp(), confirmedBy: saMe()
+    });
+    const update = Object.assign({ plan, branchesPaid: branches, paidUntil, lastPaymentAt: firebase.firestore.FieldValue.serverTimestamp(), lastPaymentId: 'manual:' + ref.id }, saStamp());
+    if (t.status === 'pending') update.status = 'active';
+    batch.update(db.collection('tenants').doc(t.id), update);
+    await batch.commit();
+    document.getElementById('saRecordDialog').close();
+  } catch (e) {
+    msg.textContent = 'Could not save: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
 }

@@ -170,7 +170,7 @@ export async function settle(db, paynow, id, now) {
     };
     if (tenant.status === 'pending') update.status = 'active';
     tx.update(tenantRef, update);
-    const done = { status: 'paid', paidUntil, paynowReference: result.paynowReference, paynowStatus: result.status, paidAt: FieldValue.serverTimestamp() };
+    const done = { status: 'paid', paidFrom: Timestamp.fromDate(now instanceof Date ? now : new Date()), paidUntil, paynowReference: result.paynowReference, paynowStatus: result.status, paidAt: FieldValue.serverTimestamp() };
     tx.update(payRef, done);
     return Object.assign(fresh, done);
   });
