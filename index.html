@@ -2022,28 +2022,29 @@
       <div id="view-superadmin" style="display: none;">
         <style>
           #view-superadmin .sa-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
-          #view-superadmin .sa-head h1 { font-size: 1.8rem; font-weight: 800; color: var(--sc-navy); }
+          #view-superadmin .sa-head h1 { font-size: 1.4rem; font-weight: 800; color: var(--sc-navy); }
           #view-superadmin .sa-head p { color: gray; font-size: 0.9rem; margin-top: 5px; }
-          #view-superadmin .sa-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 20px; }
-          #view-superadmin .sa-stat { background: white; border: 1px solid #e2e8f0; border-left: 5px solid var(--sc-navy); border-radius: 12px; padding: 16px 18px; text-align: left; cursor: pointer; font-family: inherit; }
+          #view-superadmin .sa-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 16px; }
+          #view-superadmin .sa-stat { background: white; border: 1px solid #e2e8f0; border-left: 5px solid var(--sc-navy); border-radius: 10px; padding: 10px 14px; text-align: left; cursor: pointer; font-family: inherit; }
           #view-superadmin .sa-stat:hover { border-color: var(--sc-cyan-bright); }
           #view-superadmin .sa-stat .l { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: #6b7280; }
-          #view-superadmin .sa-stat .v { font-size: 1.8rem; font-weight: 800; margin-top: 6px; color: var(--sc-navy); }
+          #view-superadmin .sa-stat .v { font-size: 1.35rem; font-weight: 800; margin-top: 4px; color: var(--sc-navy); }
           #view-superadmin .sa-stat.warn { border-left-color: #d97706; } #view-superadmin .sa-stat.warn .v { color: #d97706; }
           #view-superadmin .sa-stat.bad { border-left-color: #dc2626; } #view-superadmin .sa-stat.bad .v { color: #dc2626; }
           #view-superadmin .sa-toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
           #view-superadmin .sa-toolbar input { max-width: 320px; }
           #view-superadmin .sa-chip { padding: 7px 14px; border-radius: 20px; border: 1px solid #e2e8f0; background: white; font-size: 0.85rem; font-weight: 600; color: #6b7280; cursor: pointer; }
           #view-superadmin .sa-chip[aria-pressed="true"] { background: var(--sc-navy); color: white; border-color: var(--sc-navy); }
-          #view-superadmin table { width: 100%; border-collapse: collapse; font-size: 0.9rem; background: white; }
-          #view-superadmin th { text-align: left; padding: 12px; background: #f8fafc; color: #6b7280; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
-          #view-superadmin td { padding: 12px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+          #view-superadmin table { width: 100%; border-collapse: collapse; font-size: 0.85rem; background: white; }
+          #view-superadmin th { text-align: left; padding: 9px 10px; background: #f8fafc; color: #6b7280; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+          #view-superadmin td { padding: 9px 10px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
           #view-superadmin .sa-name { font-weight: 700; color: var(--sc-navy); }
           #view-superadmin .sa-meta { color: #6b7280; font-size: 0.82rem; margin-top: 3px; overflow-wrap: anywhere; }
           #view-superadmin .sa-meta a { color: #16a34a; font-weight: 600; text-decoration: none; }
           #view-superadmin .sa-late { color: #dc2626; font-weight: 700; }
-          #view-superadmin .sa-actions { white-space: nowrap; text-align: right; }
-          #view-superadmin .sa-btn { padding: 6px 12px; border-radius: 6px; font-size: 0.85rem; font-weight: 700; cursor: pointer; margin-left: 4px; border: 1px solid #e2e8f0; background: white; color: var(--sc-cyan); }
+          #view-superadmin .sa-actions { text-align: right; width: 1%; min-width: 225px; }
+          #view-superadmin .sa-actions .sa-btn { margin: 2px 0 2px 4px; white-space: nowrap; }
+          #view-superadmin .sa-btn { padding: 5px 10px; border-radius: 6px; font-size: 0.85rem; font-weight: 700; cursor: pointer; margin-left: 4px; border: 1px solid #e2e8f0; background: white; color: var(--sc-cyan); }
           #view-superadmin .sa-btn.go { background: #16a34a; border-color: #16a34a; color: white; }
           #view-superadmin .sa-btn.stop { color: #dc2626; border-color: #fecaca; }
           #view-superadmin .sa-badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; }
@@ -2064,6 +2065,18 @@
           .sa-dialog .sa-cancel { padding: 12px 20px; border-radius: 6px; border: 1px solid #e2e8f0; background: white; cursor: pointer; font-weight: bold; }
           .sa-dialog .sa-msg { margin-top: 12px; color: #dc2626; font-size: 0.9rem; }
           @media (max-width: 700px) { .sa-dialog .sa-grid { grid-template-columns: 1fr; } }
+          #view-superadmin .sa-tabs { display: flex; gap: 6px; margin: 4px 0 14px; border-bottom: 2px solid #e2e8f0; }
+          #view-superadmin .sa-tab { padding: 9px 16px; border: none; background: none; font-weight: 700; font-size: 0.95rem; color: #6b7280; cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -2px; font-family: inherit; }
+          #view-superadmin .sa-tab[aria-pressed="true"] { color: var(--sc-navy); border-bottom-color: var(--sc-navy); }
+          /* Phones and narrow screens: each row becomes a card */
+          @media (max-width: 900px) {
+            #view-superadmin table.sa-cards thead { display: none; }
+            #view-superadmin table.sa-cards tr { display: block; padding: 8px 0; border-bottom: 1px solid #e2e8f0; }
+            #view-superadmin table.sa-cards td { display: block; border: none; padding: 3px 12px; }
+            #view-superadmin table.sa-cards td[data-label]::before { content: attr(data-label) ": "; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; color: #6b7280; }
+            #view-superadmin table.sa-cards td.sa-actions { text-align: left; width: auto; min-width: 0; padding-top: 6px; }
+            #view-superadmin table.sa-cards td.sa-actions .sa-btn { margin: 2px 4px 2px 0; }
+          }
         </style>
 
         <div class="sa-head">
@@ -2106,6 +2119,7 @@
             <button class="sa-stat" onclick="saSetFilter('paying')"><div class="l">Paying shops</div><div class="v" id="saStatPaying">–</div></button>
             <button class="sa-stat bad" onclick="saSetFilter('overdue')"><div class="l">Payment overdue</div><div class="v" id="saStatOverdue">–</div></button>
             <button class="sa-stat bad" onclick="saSetFilter('suspended')"><div class="l">Suspended</div><div class="v" id="saStatSuspended">–</div></button>
+            <button class="sa-stat" onclick="saShowTab('payments'); saSetPayRange('month')"><div class="l">Received this month</div><div class="v" id="saStatReceived">–</div></button>
           </div>
 
           <!-- EcoCash payments sent by hand, and Paynow payments that need a look -->
@@ -2119,6 +2133,12 @@
             </div>
           </div>
 
+          <div class="sa-tabs" role="tablist">
+            <button type="button" class="sa-tab" data-tab="clients" aria-pressed="true" onclick="saShowTab('clients')">🏪 Clients</button>
+            <button type="button" class="sa-tab" data-tab="payments" aria-pressed="false" onclick="saShowTab('payments')">💰 Payments received</button>
+          </div>
+
+          <div id="saClientsTab">
           <div class="sa-toolbar">
             <input type="text" id="saSearch" placeholder="Search name, email or phone…" oninput="saRender()" aria-label="Search clients">
             <div id="saChips" style="display: flex; gap: 6px; flex-wrap: wrap;">
@@ -2132,16 +2152,16 @@
           </div>
 
           <div class="table-scroll-container" style="max-height: none; border: 1px solid #e2e8f0; border-radius: 12px;">
-            <table>
+            <table class="sa-cards">
               <thead>
-                <tr><th>Business</th><th>Status</th><th>Plan</th><th>Paid until</th><th>Registered</th><th>Last seen</th><th></th></tr>
+                <tr><th>Business</th><th>Status</th><th>Plan</th><th>Paid until</th><th>Registered · last seen</th><th></th></tr>
               </thead>
-              <tbody id="saRows"><tr><td colspan="7" class="sa-empty">Loading clients…</td></tr></tbody>
+              <tbody id="saRows"><tr><td colspan="6" class="sa-empty">Loading clients…</td></tr></tbody>
             </table>
           </div>
+          </div>
           <!-- Every plan payment received: Paynow, EcoCash and recorded by hand (app.js → PAYMENTS RECEIVED) -->
-          <div id="saPaymentsWrap" style="margin-top: 26px;">
-            <h3 style="color: var(--sc-navy); margin-bottom: 10px;">💰 Payments received</h3>
+          <div id="saPaymentsWrap" style="display: none;">
             <div class="sa-toolbar">
               <input type="text" id="saPaySearch" placeholder="Search shop, reference or method…" oninput="saRenderPayments()" aria-label="Search payments">
               <div id="saPayChips" style="display: flex; gap: 6px; flex-wrap: wrap;">
@@ -2155,7 +2175,7 @@
             </div>
             <p style="margin: 0 0 10px; color: #374151;"><b id="saPayCount">0</b> payment(s), total <b id="saPayTotal">$0.00</b></p>
             <div class="table-scroll-container" style="max-height: none; border: 1px solid #e2e8f0; border-radius: 12px;">
-              <table>
+              <table class="sa-cards">
                 <thead><tr><th>Paid on</th><th>Shop</th><th>Plan</th><th>Amount</th><th>How</th><th>Period paid for</th><th>Confirmed by</th></tr></thead>
                 <tbody id="saPayRows"><tr><td colspan="7" class="sa-empty">Loading payments…</td></tr></tbody>
               </table>

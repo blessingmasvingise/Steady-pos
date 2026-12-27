@@ -5948,7 +5948,7 @@ function openSuperAdmin() {
     saRender();
   }, err => {
     saStopListener = null;
-    document.getElementById('saRows').innerHTML = `<tr><td colspan="7" class="sa-empty">Could not load clients: ${escapeHtml(err.message)}<br>If you just confirmed your email, sign out and in again.</td></tr>`;
+    document.getElementById('saRows').innerHTML = `<tr><td colspan="6" class="sa-empty">Could not load clients: ${escapeHtml(err.message)}<br>If you just confirmed your email, sign out and in again.</td></tr>`;
   });
 
   // EcoCash payments shops say they sent, waiting for a check against Steady Core's EcoCash messages
@@ -6035,6 +6035,7 @@ function saStamp() {
 
 function saSetFilter(value) {
   saFilter = value;
+  if (typeof saShowTab === 'function' && document.getElementById('saClientsTab')) saShowTab('clients');
   document.querySelectorAll('#saChips .sa-chip').forEach(c => c.setAttribute('aria-pressed', String(c.dataset.filter === value)));
   saRender();
 }
@@ -6075,7 +6076,7 @@ function saRender() {
 
   const body = document.getElementById('saRows');
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="7" class="sa-empty">${saTenants.length ? 'No clients match.' : 'No clients yet. New registrations appear here.'}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="6" class="sa-empty">${saTenants.length ? 'No clients match.' : 'No clients yet. New registrations appear here.'}</td></tr>`;
     return;
   }
 
@@ -6105,11 +6106,10 @@ function saRender() {
     const lateNote = !late ? '' : state.kind === 'grace' ? `In grace: locks in ${state.daysLeft} day${state.daysLeft === 1 ? '' : 's'}` : 'Locked: not paid';
     return `<tr>
       <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
-      <td><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
-      <td>${escapeHtml(planLabel(t))}</td>
-      <td class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}<div class="sa-meta" data-last-paid="${id}"></div></td>
-      <td>${saFmtDate(t.createdAt)}</td>
-      <td>${saFmtAgo(t.lastSeenAt)}</td>
+      <td data-label="Status"><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
+      <td data-label="Plan">${escapeHtml(planLabel(t))}</td>
+      <td data-label="Paid until" class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}<div class="sa-meta" data-last-paid="${id}"></div></td>
+      <td data-label="Registered">${saFmtDate(t.createdAt)}<div class="sa-meta">Seen: ${saFmtAgo(t.lastSeenAt)}</div></td>
       <td class="sa-actions">${actions}</td>
     </tr>`;
   }).join('');
@@ -8210,6 +8210,9 @@ function saLastPayment(tenantId) {
 }
 
 function saRenderPayments() {
+  const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  const stat = document.getElementById('saStatReceived');
+  if (stat) stat.textContent = money(saAllPayments().filter(p => p.paidOn && p.paidOn >= monthStart).reduce((s, p) => s + p.amount, 0));
   const rows = saShownPayments();
   const total = rows.reduce((s, p) => s + p.amount, 0);
   document.getElementById('saPayCount').textContent = rows.length;
@@ -8217,13 +8220,13 @@ function saRenderPayments() {
   document.getElementById('saPayRows').innerHTML = rows.length ? rows.map(p => {
     const plan = STEADY_PLANS[p.plan];
     return `<tr>
-      <td>${p.paidOn ? saFmtDate(p.paidOn) : '—'}</td>
+      <td data-label="Paid on">${p.paidOn ? saFmtDate(p.paidOn) : '—'}</td>
       <td><div class="sa-name">${escapeHtml(p.businessName || p.tenantId)}</div></td>
-      <td>${escapeHtml(plan ? plan.name : p.plan || '')} × ${Number(p.branches) || 1}</td>
-      <td><b>${money(p.amount)}</b></td>
-      <td>${escapeHtml(SA_METHODS[p.method] || p.method)}${p.reference ? `<div class="sa-meta">${escapeHtml(p.reference)}</div>` : ''}</td>
-      <td><b>${p.from ? saFmtDate(p.from) : '—'}</b> to <b>${p.until ? saFmtDate(p.until) : '—'}</b></td>
-      <td><div class="sa-meta">${escapeHtml(p.by)}</div>${p.note ? `<div class="sa-meta">📝 ${escapeHtml(p.note)}</div>` : ''}</td>
+      <td data-label="Plan">${escapeHtml(plan ? plan.name : p.plan || '')} × ${Number(p.branches) || 1}</td>
+      <td data-label="Amount"><b>${money(p.amount)}</b></td>
+      <td data-label="How">${escapeHtml(SA_METHODS[p.method] || p.method)}${p.reference ? `<div class="sa-meta">${escapeHtml(p.reference)}</div>` : ''}</td>
+      <td data-label="Period paid for"><b>${p.from ? saFmtDate(p.from) : '—'}</b> to <b>${p.until ? saFmtDate(p.until) : '—'}</b></td>
+      <td data-label="Confirmed by"><div class="sa-meta">${escapeHtml(p.by)}</div>${p.note ? `<div class="sa-meta">📝 ${escapeHtml(p.note)}</div>` : ''}</td>
     </tr>`;
   }).join('') : '<tr><td colspan="7" class="sa-empty">No payments in this period.</td></tr>';
   if (document.getElementById('saRows') && saTenants.length) saRenderLastPaid();
@@ -8237,12 +8240,19 @@ function saRenderLastPaid() {
   });
 }
 
+function saShowTab(tab) {
+  document.getElementById('saClientsTab').style.display = tab === 'clients' ? '' : 'none';
+  document.getElementById('saPaymentsWrap').style.display = tab === 'payments' ? '' : 'none';
+  document.querySelectorAll('#view-superadmin .sa-tab').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tab === tab)));
+}
+
 function saShowShopPayments(id) {
   const t = saTenants.find(x => x.id === id);
   if (!t) return;
+  saShowTab('payments');
   document.getElementById('saPaySearch').value = t.businessName || t.email || id;
   saSetPayRange('all');
-  document.getElementById('saPaymentsWrap').scrollIntoView({ behavior: 'smooth' });
+  document.getElementById('saPaymentsWrap').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function saDownloadPayments() {
