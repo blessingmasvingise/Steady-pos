@@ -521,7 +521,10 @@ function applyPlanToUI() {
   const waTab = document.getElementById('tab-set-whatsapp');
   if (waTab) waTab.classList.toggle('plan-locked', !planAllows('whatsapp'));
   const prodNav = document.getElementById('nav-production');
-  if (prodNav) prodNav.style.display = canOpenProduction() ? 'block' : 'none';
+  if (prodNav) {
+    prodNav.style.display = canOpenProduction() ? 'block' : 'none';
+    prodNav.textContent = productionMode() === 'poultry' ? '🐔 Poultry farm' : '🏭 Production';
+  }
   const prodView = document.getElementById('view-production');
   if (prodView && prodView.style.display === 'block' && !canOpenProduction() && typeof switchView === 'function') switchView('pos');
 
@@ -6112,7 +6115,7 @@ function saRender() {
     return `<tr>
       <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
       <td data-label="Status"><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
-      <td data-label="Plan">${escapeHtml(planLabel(t))}${t.production ? '<div class="sa-meta">🏭 Production</div>' : ''}</td>
+      <td data-label="Plan">${escapeHtml(planLabel(t))}${t.production ? `<div class="sa-meta">${t.production === 'poultry' ? '🐔 Poultry' : '🏭 Production'}</div>` : ''}</td>
       <td data-label="Paid until" class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}<div class="sa-meta" data-last-paid="${id}"></div></td>
       <td data-label="Registered">${saFmtDate(t.createdAt)}<div class="sa-meta">Seen: ${saFmtAgo(t.lastSeenAt)}</div></td>
       <td class="sa-actions">${actions}</td>
@@ -8379,7 +8382,7 @@ function productionMode() {
 }
 
 function canOpenProduction() {
-  return productionMode() === 'manufacturing' && canManageStock();
+  return ['manufacturing', 'poultry'].includes(productionMode()) && canManageStock();
 }
 
 function prodBranch() {
@@ -8421,17 +8424,25 @@ function prodDate(v) {
 }
 
 // ---------- Opening the screen ----------
+// Which tabs each kind of production has
+const PROD_TABS = { manufacturing: ['runs', 'recipes', 'materials'], poultry: ['flocks', 'materials'] };
+
 function openProduction() {
   if (!document.getElementById('prodStartDate').value) setDateRange('prod', 29, 0);
-  showProdTab(prodTab);
+  const poultry = isPoultry();
+  document.getElementById('prodTitle').textContent = poultry ? '🐔 Poultry farm' : '🏭 Production';
+  document.getElementById('prodMatTabBtn').textContent = poultry ? 'Feed & medicine' : 'Raw materials';
+  const tabs = PROD_TABS[productionMode()] || PROD_TABS.manufacturing;
+  showProdTab(tabs.includes(prodTab) ? prodTab : tabs[0]);
 }
 
 function showProdTab(tab) {
   prodTab = tab;
-  ['runs', 'recipes', 'materials'].forEach(t => {
+  const tabs = PROD_TABS[productionMode()] || PROD_TABS.manufacturing;
+  ['runs', 'recipes', 'flocks', 'materials'].forEach(t => {
     document.getElementById('prod-' + t).style.display = t === tab ? 'block' : 'none';
     const b = document.querySelector(`#prodTabs [data-tab="${t}"]`);
-    if (b) b.setAttribute('aria-pressed', String(t === tab));
+    if (b) { b.setAttribute('aria-pressed', String(t === tab)); b.style.display = tabs.includes(t) ? '' : 'none'; }
   });
   loadProduction();
 }
@@ -8447,11 +8458,14 @@ async function loadProduction() {
     const start = document.getElementById('prodStartDate').value;
     const end = document.getElementById('prodEndDate').value;
     let runsQ = db.collection('productionRuns').where('tenantId', '==', tid);
-    const [mats, recs, runs, prods] = await Promise.all([
+    const poultry = isPoultry();
+    const none = Promise.resolve({ docs: [] });
+    const [mats, recs, runs, prods, flocks] = await Promise.all([
       db.collection('materials').where('tenantId', '==', tid).get(),
-      db.collection('recipes').where('tenantId', '==', tid).get(),
-      runsQ.get(),
-      branch === 'HQ' ? Promise.resolve({ docs: [] }) : db.collection('products').where('tenantId', '==', tid).where('branch', '==', branch).get()
+      poultry ? none : db.collection('recipes').where('tenantId', '==', tid).get(),
+      poultry ? none : runsQ.get(),
+      branch === 'HQ' ? Promise.resolve({ docs: [] }) : db.collection('products').where('tenantId', '==', tid).where('branch', '==', branch).get(),
+      poultry ? db.collection('flocks').where('tenantId', '==', tid).get() : none
     ]);
     if (loadId !== prodLoadId) return;
     const list = snap => snap.docs.map(d => Object.assign({ id: d.id }, d.data({ serverTimestamps: 'estimate' })));
@@ -8462,10 +8476,12 @@ async function loadProduction() {
     prodRuns = list(runs).filter(r => mine(r) && (!from || prodDate(r.date) >= from) && (!to || prodDate(r.date) <= to))
       .sort((a, b) => (prodDate(b.date) || 0) - (prodDate(a.date) || 0));
     prodProducts = prods.docs.map(d => Object.assign({ sku: d.id }, d.data())).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    prodFlocks = list(flocks).filter(mine).sort((a, b) => String(b.placedDate).localeCompare(String(a.placedDate)));
     markDateRange('prod', 'prodRanges');
     renderMaterials();
     renderRecipes();
     renderRuns();
+    renderFlocks();
   } catch (error) {
     if (loadId !== prodLoadId) return;
     showLoadError('prodError', error);
@@ -8491,7 +8507,7 @@ function renderMaterials() {
   document.getElementById('materialsBody').innerHTML = rows.length ? rows.map(m => {
     const lowNow = Number(m.stock) <= (Number(m.lowLevel) || 0);
     return `<tr>
-      <td class="inv-item" data-label="Material"><strong>${escapeHtml(m.name)}</strong>${isHQ ? `<small>${escapeHtml(m.branch)}</small>` : ''}</td>
+      <td class="inv-item" data-label="Material"><strong>${escapeHtml(m.name)}</strong>${isPoultry() || isHQ ? `<small>${[isPoultry() ? MATERIAL_KINDS[m.kind] || 'Other' : '', isHQ ? m.branch : ''].filter(Boolean).map(escapeHtml).join(' · ')}</small>` : ''}</td>
       <td class="inv-num" data-label="In stock"><span class="${Number(m.stock) < 0 ? 'money-out' : ''}">${prodQty(m.stock)} ${escapeHtml(m.unit)}</span>${lowNow ? ' <span class="q-badge q-expired">Low</span>' : ''}</td>
       <td class="inv-num" data-label="Cost per unit">${moneyText(Number(m.cost) || 0)} / ${escapeHtml(m.unit)}</td>
       <td class="inv-num" data-label="Value">${moneyText(Math.max(0, Number(m.stock) || 0) * (Number(m.cost) || 0))}</td>
@@ -8516,6 +8532,8 @@ function openMaterialModal(id) {
   document.getElementById('matUnit').disabled = !!m && Number(m.stock) !== 0; // changing the unit of stock already counted would make it wrong
   document.getElementById('matLow').value = m ? (Number(m.lowLevel) || 0) : '';
   document.getElementById('matOpeningRow').style.display = m ? 'none' : '';
+  document.getElementById('matKindRow').style.display = isPoultry() ? '' : 'none';
+  document.getElementById('matKind').value = m ? (m.kind || 'other') : 'feed';
   document.getElementById('matOpening').value = '';
   document.getElementById('matOpeningCost').value = '';
   document.getElementById('materialModal').style.display = 'flex';
@@ -8530,6 +8548,7 @@ async function saveMaterial() {
   const name = document.getElementById('matName').value.trim();
   const unit = document.getElementById('matUnit').value;
   const low = Number(document.getElementById('matLow').value) || 0;
+  const kind = isPoultry() ? document.getElementById('matKind').value : (editingMaterial && editingMaterial.kind) || '';
   if (!name) return alert("Enter the material's name.");
   if (!MATERIAL_UNITS.includes(unit)) return alert("Choose the unit.");
   if (low < 0) return alert("The low-stock level can't be below 0.");
@@ -8542,14 +8561,14 @@ async function saveMaterial() {
   try {
     const batch = db.batch();
     if (editingMaterial) {
-      batch.update(db.collection('materials').doc(editingMaterial.id), { name, unit, lowLevel: low, updatedBy: loggedInUser, updatedAt: timeNow() });
+      batch.update(db.collection('materials').doc(editingMaterial.id), { name, unit, kind, lowLevel: low, updatedBy: loggedInUser, updatedAt: timeNow() });
     } else {
       const opening = cleanQty(Number(document.getElementById('matOpening').value) || 0);
       const openingCost = Number(document.getElementById('matOpeningCost').value) || 0;
       if (opening < 0 || openingCost < 0) { btn.disabled = false; return alert("Opening stock and cost can't be below 0."); }
       if (opening > 0 && !(openingCost > 0) && !confirm("No cost per unit was entered, so this stock will count as free in the batch costs. Save anyway?")) { btn.disabled = false; return; }
       const ref = db.collection('materials').doc();
-      batch.set(ref, { name, unit, lowLevel: low, stock: opening, cost: roundTo4(openingCost), branch, tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow() });
+      batch.set(ref, { name, unit, kind, lowLevel: low, stock: opening, cost: roundTo4(openingCost), branch, tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow() });
       if (opening > 0) logMaterial(batch, { id: ref.id, name, unit, branch }, 'Opening stock', opening, openingCost, '');
     }
     await commitOrQueue(batch, `Material "${name}"`);
@@ -8617,19 +8636,7 @@ async function saveReceiveMaterial() {
     });
     logMaterial(batch, m, 'Received', qty, unitCost, supplier);
     const description = `Raw material: ${prodQty(qty)} ${m.unit} ${m.name}${supplier ? ' from ' + supplier : ''}`;
-    if (total > 0 && (paidFrom === 'Bank' || paidFrom === 'Till')) {
-      batch.set(db.collection('finance').doc(), {
-        date: timeNow(), type: 'Inventory Purchase', amount: total, paidFrom, description,
-        branch: m.branch, tenantId: currentTenantId(), user: loggedInUser || 'Admin'
-      });
-    } else if (total > 0 && paidFrom === 'Creditors') {
-      const due = new Date(Date.now() + 30 * 86400000);
-      batch.set(db.collection('creditors').doc(), {
-        supplier, phone: '', reference: '', category: 'Stock', description, total, balance: total, paid: 0, branch: m.branch,
-        billDate: firebase.firestore.Timestamp.now(), dueDate: firebase.firestore.Timestamp.fromDate(due),
-        status: 'Active', tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow()
-      });
-    }
+    recordInputPayment(batch, total, paidFrom, supplier, description, m.branch);
     await commitOrQueue(batch, `${m.name} received`);
     document.getElementById('receiveMaterialModal').style.display = 'none';
     loadProduction();
@@ -9056,4 +9063,544 @@ function downloadProductionCSV() {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+// ==========================================
+// PRODUCTION → POULTRY: flocks of broilers or layers
+// ==========================================
+// Switched on per shop in Super Admin (tenants.production = 'poultry'). Uses the same raw materials
+// as manufacturing (feed, medicine and vaccines, marked by kind).
+//   flocks     one group of birds placed in a house on a day, with running totals
+//   flockLogs  daily records (deaths, feed and medicine used, eggs) and birds out (sold, slaughtered)
+// Costs: the chicks, and all feed and medicine of broilers, build up on the flock ("cost not yet passed on").
+// Birds that leave take their share of it (cost ÷ birds alive) into the product they become.
+// Layers: feed and medicine given on a day eggs are collected become the cost of those eggs; before
+// they lay, it builds up on the flock like broilers (rearing cost, passed on to hens sold at the end).
+
+const FLOCK_TYPES = { broiler: 'Broilers (meat)', layer: 'Layers (eggs)' };
+const MATERIAL_KINDS = { feed: 'Feed', medicine: 'Medicine / vaccine', other: 'Other' };
+let prodFlocks = [];
+let flockForm = null;     // flock the daily record / birds-out form is for
+let viewingFlock = null;
+
+// Paying for what came in (materials, chicks): from the bank, the till, or owed to the supplier
+function recordInputPayment(batch, total, paidFrom, supplier, description, branch) {
+  if (!(total > 0)) return;
+  if (paidFrom === 'Bank' || paidFrom === 'Till') {
+    batch.set(db.collection('finance').doc(), {
+      date: timeNow(), type: 'Inventory Purchase', amount: total, paidFrom, description,
+      branch, tenantId: currentTenantId(), user: loggedInUser || 'Admin'
+    });
+  } else if (paidFrom === 'Creditors') {
+    const due = new Date(Date.now() + 30 * 86400000);
+    batch.set(db.collection('creditors').doc(), {
+      supplier, phone: '', reference: '', category: 'Stock', description, total, balance: total, paid: 0, branch,
+      billDate: firebase.firestore.Timestamp.now(), dueDate: firebase.firestore.Timestamp.fromDate(due),
+      status: 'Active', tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow()
+    });
+  }
+}
+
+function isPoultry() {
+  return productionMode() === 'poultry';
+}
+
+function flockAgeDays(f, on) {
+  if (!f.placedDate) return 0;
+  const start = new Date(f.placedDate + 'T00:00:00');
+  const day = on ? new Date(on) : new Date();
+  return Math.max(0, Math.floor((new Date(day.getFullYear(), day.getMonth(), day.getDate()) - start) / 86400000));
+}
+
+function flockCostPerBird(f) {
+  return Number(f.alive) > 0 ? (Number(f.costOpen) || 0) / Number(f.alive) : 0;
+}
+
+function flockMortality(f) {
+  return Number(f.birdsPlaced) > 0 ? (Number(f.deaths) || 0) / Number(f.birdsPlaced) * 100 : 0;
+}
+
+// Feed conversion: kg of feed for each kg of bird out (only when the weight out was recorded)
+function flockFCR(f) {
+  return Number(f.outKg) > 0 ? (Number(f.feedKg) || 0) / Number(f.outKg) : null;
+}
+
+// Feed in kg: materials counted in kg or g
+function feedKgOf(lines, materials) {
+  return lines.reduce((s, l) => {
+    const m = materials.find(x => x.id === l.materialId);
+    if (!m || m.kind !== 'feed') return s;
+    if (m.unit === 'kg') return s + l.qty;
+    if (m.unit === 'g') return s + l.qty / 1000;
+    return s;
+  }, 0);
+}
+
+function productOptions(selected, blankText) {
+  return `<option value="">${escapeHtml(blankText)}</option>` +
+    prodProducts.map(p => `<option value="${escapeHtml(p.sku)}"${p.sku === selected ? ' selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(p.unit || 'Pcs')})</option>`).join('') +
+    '<option value="__new">+ A new product...</option>';
+}
+
+// "+ A new product..." in any product list: makes it in this branch, then picks it
+async function newProductInto(selectId, suggested, blankText) {
+  const sel = document.getElementById(selectId);
+  if (sel.value !== '__new') return;
+  sel.value = '';
+  const name = prompt("Name of the product, as it should appear at the till (e.g. Live broiler, Dressed chicken, Eggs tray of 30):", suggested || '');
+  if (!name || !name.trim()) return;
+  const byKg = confirm(`Is "${name.trim()}" sold by the kg?\n\nOK = by the kg. Cancel = by the piece (bird, tray...).`);
+  const priceText = prompt(`Selling price of one ${byKg ? 'kg' : 'piece'} of "${name.trim()}" at the till:`, '');
+  if (priceText === null) return;
+  const price = Number(priceText);
+  if (!(price >= 0)) return alert("Enter the selling price as a number.");
+  try {
+    await createProduct({ name: name.trim(), price: roundMoney(price), costPrice: 0, unit: byKg ? 'Kg' : 'Pcs', category: 'Production', barcode: '' }, 0, prodBranch(), 'Bank');
+    await loadProduction();
+    const made = prodProducts.find(p => p.name === name.trim());
+    sel.innerHTML = productOptions(made ? made.sku : '', blankText);
+    if (typeof sel.onchange === 'function') sel.onchange();
+  } catch (error) {
+    alert("The product was not created: " + error.message);
+  }
+}
+
+// ---------- Flocks list ----------
+function renderFlocks() {
+  const showClosed = document.getElementById('flockShowClosed').checked;
+  const isHQ = prodBranch() === 'HQ';
+  const rows = prodFlocks.filter(f => showClosed || f.status !== 'Closed');
+  const active = prodFlocks.filter(f => f.status !== 'Closed');
+  document.getElementById('flock-count').textContent = active.length;
+  document.getElementById('flock-alive').textContent = active.reduce((s, f) => s + (Number(f.alive) || 0), 0).toLocaleString();
+  document.getElementById('flock-value').textContent = moneyText(active.reduce((s, f) => s + (Number(f.costOpen) || 0), 0));
+  document.getElementById('flocksBody').innerHTML = rows.length ? rows.map(f => {
+    const age = flockAgeDays(f);
+    const fcr = flockFCR(f);
+    const layer = f.type === 'layer';
+    const closed = f.status === 'Closed';
+    return `<tr${closed ? ' class="hr-left"' : ''}>
+      <td class="inv-item" data-label="Flock"><strong>${escapeHtml(f.name)}</strong><small>${escapeHtml(FLOCK_TYPES[f.type] || f.type)}${isHQ ? ' · ' + escapeHtml(f.branch) : ''} · placed ${escapeHtml(f.placedDate || '')}</small></td>
+      <td class="inv-num" data-label="Age">${age} days<small>week ${Math.floor(age / 7) + 1}</small></td>
+      <td class="inv-num" data-label="Birds"><b>${(Number(f.alive) || 0).toLocaleString()}</b><small>of ${(Number(f.birdsPlaced) || 0).toLocaleString()} placed${f.birdsOut ? `, ${Number(f.birdsOut).toLocaleString()} out` : ''}</small></td>
+      <td class="inv-num" data-label="Deaths"><span class="${flockMortality(f) > 5 ? 'money-out' : ''}">${(Number(f.deaths) || 0).toLocaleString()}</span><small>${flockMortality(f).toFixed(1)}%</small></td>
+      <td class="inv-num" data-label="Feed used">${prodQty(f.feedKg || 0)} kg${fcr !== null ? `<small>FCR ${fcr.toFixed(2)}</small>` : Number(f.alive) > 0 && f.feedKg ? `<small>${prodQty((f.feedKg || 0) / (Number(f.birdsPlaced) || 1))} kg a bird</small>` : ''}</td>
+      <td class="inv-num" data-label="${layer ? 'Eggs' : 'Weight'}">${layer ? `${(Number(f.eggsGood) || 0).toLocaleString()}${f.lastLayingPct !== undefined && f.lastLayingPct !== null ? `<small>laying ${Number(f.lastLayingPct).toFixed(0)}%</small>` : ''}` : (f.lastWeightG ? `${Number(f.lastWeightG).toLocaleString()} g<small>average</small>` : '-')}</td>
+      <td class="inv-num" data-label="Cost on flock">${moneyText(Number(f.costOpen) || 0)}${Number(f.alive) > 0 ? `<small>${moneyText(flockCostPerBird(f))} a bird</small>` : ''}</td>
+      <td class="inv-actions no-print" data-label="Actions">
+        ${closed ? '' : `<button type="button" class="inv-restock" onclick="openFlockDaily('${escapeHtml(f.id)}')">Daily record</button>
+        <button type="button" onclick="openFlockOut('${escapeHtml(f.id)}')">Birds out</button>`}
+        <button type="button" onclick="openFlockDetails('${escapeHtml(f.id)}')">Details</button>
+        ${closed ? '' : `<button type="button" class="inv-delete" onclick="closeFlock('${escapeHtml(f.id)}')">Close</button>`}
+      </td>
+    </tr>`;
+  }).join('') : `<tr><td class="inv-empty" colspan="8">${prodFlocks.length ? 'No active flocks. Tick "Show closed flocks" to see old ones.' : 'No flocks yet. Add your feed and medicines first (Feed & medicine tab), then press "+ New flock".'}</td></tr>`;
+}
+
+// ---------- A new flock ----------
+function openFlockModal() {
+  if (needBranch('farm is')) return;
+  document.getElementById('flockName').value = '';
+  document.getElementById('flockType').value = 'broiler';
+  document.getElementById('flockPlaced').value = toDateInput(new Date());
+  document.getElementById('flockBirds').value = '';
+  document.getElementById('flockCost').value = '';
+  document.getElementById('flockPaidFrom').value = 'Bank';
+  document.getElementById('flockSupplier').value = '';
+  document.getElementById('flockEggsPer').value = '30';
+  document.getElementById('flockEggProduct').innerHTML = productOptions('', "Choose the egg product...");
+  flockTypeChanged();
+  document.getElementById('flockModal').style.display = 'flex';
+  document.getElementById('flockName').focus();
+}
+
+function flockTypeChanged() {
+  document.getElementById('flockEggRow').style.display = document.getElementById('flockType').value === 'layer' ? '' : 'none';
+  document.getElementById('flockSupplierRow').style.display = document.getElementById('flockPaidFrom').value === 'Creditors' ? '' : 'none';
+}
+
+async function saveFlock() {
+  const name = document.getElementById('flockName').value.trim();
+  const type = document.getElementById('flockType').value;
+  const placedDate = document.getElementById('flockPlaced').value;
+  const birds = Number(document.getElementById('flockBirds').value) || 0;
+  const cost = roundMoney(Number(document.getElementById('flockCost').value) || 0);
+  const paidFrom = document.getElementById('flockPaidFrom').value;
+  const supplier = document.getElementById('flockSupplier').value.trim();
+  const eggSku = document.getElementById('flockEggProduct').value;
+  const eggsPerUnit = Math.floor(Number(document.getElementById('flockEggsPer').value) || 0);
+  const branch = prodBranch();
+  if (!name) return alert("Give the flock a name (e.g. House 2, December).");
+  if (!FLOCK_TYPES[type]) return alert("Choose broilers or layers.");
+  if (!placedDate || placedDate > toDateInput(new Date())) return alert("Enter the day the birds were placed (not in the future).");
+  if (!(birds > 0) || !Number.isInteger(birds)) return alert("Enter how many birds were placed (a whole number).");
+  if (cost < 0) return alert("The cost can't be below 0.");
+  if (paidFrom === 'Creditors' && cost > 0 && !supplier) return alert("Enter the supplier's name, so the bill goes to Creditors.");
+  const eggProduct = prodProducts.find(p => p.sku === eggSku);
+  if (type === 'layer') {
+    if (!eggProduct) return alert("Choose the product the eggs go into at the till (or make a new one, e.g. Eggs tray of 30).");
+    if (!(eggsPerUnit >= 1)) return alert("Enter how many eggs make one of that product (30 for a tray, 1 for single eggs).");
+  }
+  if (prodFlocks.some(f => f.branch === branch && f.status !== 'Closed' && f.name.toLowerCase() === name.toLowerCase())) return alert(`There is already an active flock called "${name}".`);
+  if (cost === 0 && !confirm("No cost for the chicks was entered, so the birds will count as free. Save anyway?")) return;
+  const btn = document.getElementById('saveFlockBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.set(db.collection('flocks').doc(), {
+      name, type, placedDate, birdsPlaced: birds, alive: birds, deaths: 0, birdsOut: 0,
+      chickCost: cost, inputCost: 0, costOpen: cost, feedKg: 0, eggsGood: 0, eggsBroken: 0, outKg: 0,
+      eggProductSku: type === 'layer' ? eggProduct.sku : '', eggProductName: type === 'layer' ? eggProduct.name : '',
+      eggsPerUnit: type === 'layer' ? eggsPerUnit : 0, status: 'Active',
+      branch, tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow()
+    });
+    recordInputPayment(batch, cost, paidFrom, supplier, `${birds} ${type === 'layer' ? 'layer' : 'broiler'} chicks for flock ${name}${supplier ? ' from ' + supplier : ''}`, branch);
+    await commitOrQueue(batch, `Flock "${name}"`);
+    document.getElementById('flockModal').style.display = 'none';
+    loadProduction();
+  } catch (error) {
+    alert("The flock was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- Daily record: deaths, feed and medicine, eggs, weight ----------
+function openFlockDaily(id) {
+  flockForm = prodFlocks.find(f => f.id === id);
+  const f = flockForm;
+  if (!f) return;
+  if (f.branch !== prodBranch()) return alert(`This flock is at ${f.branch}. Choose that branch first.`);
+  const layer = f.type === 'layer';
+  document.getElementById('dailyTitle').textContent = `Daily record: ${f.name}`;
+  document.getElementById('dailyNow').textContent = `${(Number(f.alive) || 0).toLocaleString()} birds alive, ${flockAgeDays(f)} days old.`;
+  document.getElementById('dailyDate').value = toDateInput(new Date());
+  document.getElementById('dailyDeaths').value = '0';
+  document.getElementById('dailyCulls').value = '0';
+  document.getElementById('dailyEggs').value = '';
+  document.getElementById('dailyBroken').value = '';
+  document.getElementById('dailyWeight').value = '';
+  document.getElementById('dailyNotes').value = '';
+  document.getElementById('dailyEggRow').style.display = layer ? '' : 'none';
+  document.getElementById('dailyWeightRow').style.display = layer ? 'none' : '';
+  const feeds = prodMaterials.filter(m => m.branch === f.branch && m.kind === 'feed');
+  renderDailyLines(feeds.length ? [{ materialId: feeds[0].id, qty: '' }] : [{ materialId: '', qty: '' }]);
+  document.getElementById('dailyModal').style.display = 'flex';
+}
+
+function renderDailyLines(lines) {
+  const mats = prodMaterials.filter(m => m.branch === prodBranch());
+  document.getElementById('dailyLines').innerHTML = lines.map((l, i) => `
+    <div class="pay-line fl-line">
+      <select class="fl-mat" onchange="dailyPreview()">${'<option value="">Feed / medicine...</option>' + mats.map(m => `<option value="${escapeHtml(m.id)}"${m.id === l.materialId ? ' selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.unit)}, ${prodQty(m.stock)} left)</option>`).join('')}</select>
+      <input type="number" class="fl-qty pl-amount" min="0" step="any" placeholder="How much" value="${l.qty === '' || l.qty === undefined ? '' : Number(l.qty)}" oninput="dailyPreview()">
+      <button type="button" class="pos-back-btn pl-remove" aria-label="Remove" onclick="removeDailyLine(${i})">✕</button>
+    </div>`).join('');
+  dailyPreview();
+}
+
+function readDailyLines() {
+  return Array.from(document.querySelectorAll('#dailyLines .fl-line')).map(row => ({
+    materialId: row.querySelector('.fl-mat').value, qty: cleanQty(Number(row.querySelector('.fl-qty').value) || 0)
+  }));
+}
+
+function addDailyLine() {
+  renderDailyLines(readDailyLines().concat([{ materialId: '', qty: '' }]));
+}
+
+function removeDailyLine(i) {
+  const lines = readDailyLines();
+  lines.splice(i, 1);
+  renderDailyLines(lines.length ? lines : [{ materialId: '', qty: '' }]);
+}
+
+function dailyPreview() {
+  const f = flockForm;
+  if (!f) return;
+  const lines = runLinesWithCost(readDailyLines().filter(l => l.materialId && l.qty > 0));
+  const cost = batchCost(lines);
+  const lost = (Number(document.getElementById('dailyDeaths').value) || 0) + (Number(document.getElementById('dailyCulls').value) || 0);
+  const alive = (Number(f.alive) || 0) - lost;
+  const eggs = Number(document.getElementById('dailyEggs').value) || 0;
+  const parts = [];
+  if (cost > 0) parts.push(`Feed and medicine used cost ${moneyText(cost)}.`);
+  if (f.type === 'layer' && eggs > 0 && alive > 0) parts.push(`Laying ${(eggs / alive * 100).toFixed(0)}% (${eggs.toLocaleString()} eggs from ${alive.toLocaleString()} hens).`);
+  if (alive >= 0) parts.push(`${alive.toLocaleString()} birds left.`);
+  const short = lines.filter(l => l.qty > l.inStock + 0.0005);
+  document.getElementById('dailyPreview').innerHTML = escapeHtml(parts.join(' ')) +
+    (short.length ? `<br><span class="money-out">Not enough in stock: ${escapeHtml(short.map(l => `${l.name} (have ${prodQty(l.inStock)} ${l.unit})`).join(', '))}.</span>` : '');
+}
+
+async function saveFlockDaily() {
+  const f = flockForm;
+  if (!f) return;
+  const day = document.getElementById('dailyDate').value;
+  const deaths = Number(document.getElementById('dailyDeaths').value) || 0;
+  const culls = Number(document.getElementById('dailyCulls').value) || 0;
+  const layer = f.type === 'layer';
+  const eggs = layer ? Number(document.getElementById('dailyEggs').value) || 0 : 0;
+  const broken = layer ? Number(document.getElementById('dailyBroken').value) || 0 : 0;
+  const weightG = layer ? 0 : Number(document.getElementById('dailyWeight').value) || 0;
+  const raw = readDailyLines().filter(l => l.materialId || l.qty);
+  if (!day || day > toDateInput(new Date())) return alert("Choose the day of this record (not in the future).");
+  if (day < f.placedDate) return alert("That day is before the flock was placed.");
+  if ([deaths, culls, eggs, broken].some(n => n < 0 || !Number.isInteger(n))) return alert("Deaths, culls and eggs are whole numbers, 0 or more.");
+  if (weightG < 0) return alert("The weight can't be below 0.");
+  if (deaths + culls > (Number(f.alive) || 0)) return alert(`Only ${f.alive} birds are alive in this flock.`);
+  if (raw.some(l => !l.materialId || !(l.qty > 0))) return alert("Each feed or medicine line needs a material and an amount above 0, or remove the empty line.");
+  if (new Set(raw.map(l => l.materialId)).size !== raw.length) return alert("A material is listed twice. Put it on one line.");
+  if (!raw.length && !deaths && !culls && !eggs && !broken && !weightG) return alert("Nothing to record: enter deaths, feed used, eggs or a weight.");
+  const lines = runLinesWithCost(raw);
+  const short = lines.filter(l => l.qty > l.inStock + 0.0005);
+  if (short.length && !confirm(`The app shows too little of: ${short.map(l => `${l.name} (have ${prodQty(l.inStock)} ${l.unit})`).join(', ')}.\n\nIf you really had it, the stock count is wrong: the stock will go below 0 until you correct it. Save anyway?`)) return;
+  const eggProduct = eggs > 0 ? prodProducts.find(p => p.sku === f.eggProductSku) : null;
+  if (eggs > 0 && !eggProduct) return alert(`The egg product "${f.eggProductName}" is no longer in this branch's stock.`);
+
+  const cost = batchCost(lines);
+  const feedKg = cleanQty(feedKgOf(lines, prodMaterials));
+  const aliveAfter = (Number(f.alive) || 0) - deaths - culls;
+  const eggQty = eggs > 0 ? cleanQty(eggs / (Number(f.eggsPerUnit) || 1)) : 0;
+  const eggCost = eggs > 0 ? cost : 0;              // layers: that day's feed is the cost of that day's eggs
+  const toFlock = roundMoney(cost - eggCost);        // otherwise it builds up on the flock
+  const layingPct = layer && eggs > 0 && aliveAfter > 0 ? Math.round(eggs / aliveAfter * 1000) / 10 : null;
+  const inc = firebase.firestore.FieldValue.increment;
+  const btn = document.getElementById('saveDailyBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    const logRef = db.collection('flockLogs').doc();
+    lines.forEach(l => {
+      batch.update(db.collection('materials').doc(l.materialId), { stock: inc(-l.qty) });
+      logMaterial(batch, { id: l.materialId, name: l.name, unit: l.unit, branch: f.branch }, `Used: flock ${f.name}`, -l.qty, l.unitCost, day);
+    });
+    const flockUpdate = { alive: inc(-(deaths + culls)), deaths: inc(deaths + culls), inputCost: inc(cost), costOpen: inc(toFlock), feedKg: inc(feedKg), lastLogDate: day };
+    if (layer) { flockUpdate.eggsGood = inc(eggs); flockUpdate.eggsBroken = inc(broken); }
+    if (layingPct !== null) flockUpdate.lastLayingPct = layingPct;
+    if (weightG > 0) flockUpdate.lastWeightG = weightG;
+    batch.update(db.collection('flocks').doc(f.id), flockUpdate);
+    if (eggQty > 0) {
+      batch.update(db.collection('products').doc(eggProduct.sku), {
+        stock: inc(eggQty), costPrice: roundMoney(averageCost(eggProduct.stock, eggProduct.costPrice, eggQty, eggCost / eggQty))
+      });
+      logStockChange(batch, `Eggs from flock ${f.name}`, eggProduct.sku, eggProduct.name, f.branch, eggQty);
+    }
+    batch.set(logRef, {
+      type: 'daily', flockId: f.id, flockName: f.name, day, deaths, culls, eggsGood: eggs, eggsBroken: broken, layingPct,
+      eggProductSku: eggQty > 0 ? eggProduct.sku : '', eggQty, eggCost, weightG, toFlock,
+      materials: lines.map(l => ({ materialId: l.materialId, name: l.name, unit: l.unit, qty: l.qty, unitCost: roundTo4(l.unitCost), cost: roundMoney(l.qty * l.unitCost) })),
+      inputCost: cost, feedKg, notes: document.getElementById('dailyNotes').value.trim(), status: 'Done',
+      branch: f.branch, date: timeNow(), by: loggedInUser, tenantId: currentTenantId()
+    });
+    await commitOrQueue(batch, `Daily record ${f.name}`);
+    document.getElementById('dailyModal').style.display = 'none';
+    loadProduction();
+  } catch (error) {
+    alert("Not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- Birds out: sold live, slaughtered, or culled at the end ----------
+function openFlockOut(id) {
+  flockForm = prodFlocks.find(f => f.id === id);
+  const f = flockForm;
+  if (!f) return;
+  if (f.branch !== prodBranch()) return alert(`This flock is at ${f.branch}. Choose that branch first.`);
+  document.getElementById('outTitle').textContent = `Birds out: ${f.name}`;
+  document.getElementById('outNow').textContent = `${(Number(f.alive) || 0).toLocaleString()} birds alive. Cost on the flock: ${moneyText(Number(f.costOpen) || 0)} (${moneyText(flockCostPerBird(f))} a bird).`;
+  document.getElementById('outBirds').value = '';
+  document.getElementById('outKind').value = f.type === 'layer' ? 'sold' : 'slaughtered';
+  document.getElementById('outKg').value = '';
+  document.getElementById('outNotes').value = '';
+  document.getElementById('outProduct').innerHTML = productOptions('', 'Choose the product the birds go into...');
+  document.getElementById('outModal').style.display = 'flex';
+  outPreview();
+}
+
+function outProductChosen() {
+  newProductInto('outProduct', document.getElementById('outKind').value === 'slaughtered' ? 'Dressed chicken' : 'Live chicken', 'Choose the product the birds go into...');
+  outPreview();
+}
+
+function outQuantity(product, birds, kg) {
+  return product && isMeasured(product.unit) ? cleanQty(kg) : birds;
+}
+
+function outPreview() {
+  const f = flockForm;
+  if (!f) return;
+  const birds = Number(document.getElementById('outBirds').value) || 0;
+  const kg = Number(document.getElementById('outKg').value) || 0;
+  const product = prodProducts.find(p => p.sku === document.getElementById('outProduct').value);
+  const cost = roundMoney(flockCostPerBird(f) * birds);
+  const qty = outQuantity(product, birds, kg);
+  const parts = [];
+  if (birds > 0) parts.push(`These birds take ${moneyText(cost)} of the flock's cost.`);
+  if (product && qty > 0) parts.push(`${prodQty(qty)} ${product.unit || 'Pcs'} of ${product.name} go into stock at ${moneyText(cost / qty)} each.`);
+  if (birds > 0 && kg > 0) parts.push(`Average ${(kg / birds).toFixed(2)} kg a bird.`);
+  if (birds > 0 && birds === Number(f.alive)) parts.push('That is every bird: the flock will close.');
+  document.getElementById('outPreview').textContent = parts.join(' ');
+  document.getElementById('outKgLabel').textContent = product && isMeasured(product.unit) ? 'Total weight (kg), needed' : 'Total weight (kg), optional';
+}
+
+async function saveFlockOut() {
+  const f = flockForm;
+  if (!f) return;
+  const birds = Number(document.getElementById('outBirds').value) || 0;
+  const kind = document.getElementById('outKind').value;
+  const kg = cleanQty(Number(document.getElementById('outKg').value) || 0);
+  const product = prodProducts.find(p => p.sku === document.getElementById('outProduct').value);
+  if (!(birds > 0) || !Number.isInteger(birds)) return alert("Enter how many birds left the flock (a whole number).");
+  if (birds > (Number(f.alive) || 0)) return alert(`Only ${f.alive} birds are alive in this flock.`);
+  if (kg < 0) return alert("The weight can't be below 0.");
+  if (kind !== 'other' && !product) return alert("Choose the product these birds go into at the till (or make a new one).");
+  if (product && isMeasured(product.unit) && !(kg > 0)) return alert(`"${product.name}" is sold by the ${product.unit}: enter the total weight.`);
+  const closing = birds === Number(f.alive);
+  if (closing && !confirm(`That is every bird in ${f.name}. Save and close the flock?`)) return;
+  // the last birds take whatever cost is left, so nothing is lost to rounding
+  const cost = closing ? roundMoney(Number(f.costOpen) || 0) : roundMoney(flockCostPerBird(f) * birds);
+  const qty = product && kind !== 'other' ? outQuantity(product, birds, kg) : 0;
+  const inc = firebase.firestore.FieldValue.increment;
+  const btn = document.getElementById('saveOutBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    const update = { alive: inc(-birds), birdsOut: inc(birds), costOpen: inc(-cost), outKg: inc(kg) };
+    if (closing) Object.assign(update, { status: 'Closed', closedAt: timeNow(), closedBy: loggedInUser });
+    batch.update(db.collection('flocks').doc(f.id), update);
+    if (qty > 0) {
+      batch.update(db.collection('products').doc(product.sku), {
+        stock: inc(qty), costPrice: roundMoney(averageCost(product.stock, product.costPrice, qty, cost / qty))
+      });
+      logStockChange(batch, `From flock ${f.name}`, product.sku, product.name, f.branch, qty);
+    }
+    batch.set(db.collection('flockLogs').doc(), {
+      type: 'out', flockId: f.id, flockName: f.name, day: toDateInput(new Date()), outKind: kind, birds, kg,
+      productSku: qty > 0 ? product.sku : '', productName: qty > 0 ? product.name : '', productQty: qty, outCost: cost, closedFlock: closing,
+      notes: document.getElementById('outNotes').value.trim(), status: 'Done',
+      branch: f.branch, date: timeNow(), by: loggedInUser, tenantId: currentTenantId()
+    });
+    await commitOrQueue(batch, `Birds out ${f.name}`);
+    document.getElementById('outModal').style.display = 'none';
+    loadProduction();
+  } catch (error) {
+    alert("Not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function closeFlock(id) {
+  const f = prodFlocks.find(x => x.id === id);
+  if (!f) return;
+  const left = Number(f.alive) || 0;
+  if (!confirm(left > 0
+    ? `${f.name} still has ${left} birds. Close it anyway? Record them as birds out or deaths first if they've gone. The ${moneyText(Number(f.costOpen) || 0)} still on the flock stays there.`
+    : `Close ${f.name}? It will no longer show with the active flocks.`)) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('flocks').doc(id), { status: 'Closed', closedAt: timeNow(), closedBy: loggedInUser });
+    await commitOrQueue(batch, `Close ${f.name}`);
+    loadProduction();
+  } catch (error) {
+    alert("Not closed: " + error.message);
+  }
+}
+
+// ---------- One flock's records ----------
+async function openFlockDetails(id) {
+  viewingFlock = prodFlocks.find(f => f.id === id);
+  const f = viewingFlock;
+  if (!f) return;
+  const fcr = flockFCR(f);
+  document.getElementById('flockDetailTitle').textContent = `${f.name} · ${FLOCK_TYPES[f.type] || f.type}`;
+  document.getElementById('flockDetailSummary').innerHTML = `
+    <p>${escapeHtml(f.branch)} · placed ${escapeHtml(f.placedDate || '')} · ${flockAgeDays(f)} days · ${escapeHtml(f.status)}</p>
+    <div class="inv-totals">
+      <div><span>Placed</span><strong>${(Number(f.birdsPlaced) || 0).toLocaleString()}</strong></div>
+      <div><span>Alive</span><strong>${(Number(f.alive) || 0).toLocaleString()}</strong></div>
+      <div><span>Deaths & culls</span><strong>${(Number(f.deaths) || 0).toLocaleString()} (${flockMortality(f).toFixed(1)}%)</strong></div>
+      <div><span>Out</span><strong>${(Number(f.birdsOut) || 0).toLocaleString()}${f.outKg ? ` · ${prodQty(f.outKg)} kg` : ''}</strong></div>
+      <div><span>Feed</span><strong>${prodQty(f.feedKg || 0)} kg${fcr !== null ? ` · FCR ${fcr.toFixed(2)}` : ''}</strong></div>
+      ${f.type === 'layer' ? `<div><span>Eggs</span><strong>${(Number(f.eggsGood) || 0).toLocaleString()} good · ${(Number(f.eggsBroken) || 0).toLocaleString()} broken</strong></div>` : ''}
+      <div><span>Chicks cost</span><strong>${moneyText(Number(f.chickCost) || 0)}</strong></div>
+      <div><span>Feed & medicine cost</span><strong>${moneyText(Number(f.inputCost) || 0)}</strong></div>
+      <div><span>Still on the flock</span><strong>${moneyText(Number(f.costOpen) || 0)}</strong></div>
+    </div>`;
+  const body = document.getElementById('flockLogBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="5">Loading...</td></tr>';
+  document.getElementById('flockDetailModal').style.display = 'flex';
+  try {
+    const snap = await db.collection('flockLogs').where('tenantId', '==', currentTenantId()).where('flockId', '==', id).get();
+    const logs = snap.docs.map(d => Object.assign({ id: d.id }, d.data()))
+      .sort((a, b) => String(b.day).localeCompare(String(a.day)) || (prodDate(b.date) || 0) - (prodDate(a.date) || 0));
+    body.innerHTML = logs.length ? logs.map(l => {
+      const what = l.type === 'out'
+        ? `${l.birds} birds out (${escapeHtml({ sold: 'sold live', slaughtered: 'slaughtered', other: 'other' }[l.outKind] || l.outKind)})${l.kg ? `, ${prodQty(l.kg)} kg` : ''}${l.productQty ? ` → ${prodQty(l.productQty)} ${escapeHtml(l.productName)}` : ''}`
+        : [l.deaths ? `${l.deaths} died` : '', l.culls ? `${l.culls} culled` : '',
+           (l.materials || []).map(m => `${prodQty(m.qty)} ${m.unit} ${m.name}`).join(', '),
+           l.eggsGood ? `${l.eggsGood} eggs${l.layingPct !== null && l.layingPct !== undefined ? ` (${l.layingPct}%)` : ''}` : '', l.eggsBroken ? `${l.eggsBroken} broken` : '',
+           l.weightG ? `weight ${l.weightG} g` : ''].filter(Boolean).map(escapeHtml).join(' · ');
+      const voided = l.status === 'Voided';
+      return `<tr${voided ? ' class="hr-left"' : ''}>
+        <td>${escapeHtml(l.day || '')}<small>${escapeHtml(l.by || '')}</small></td>
+        <td>${what}${l.notes ? `<small>${escapeHtml(l.notes)}</small>` : ''}${voided ? `<small class="money-out">Voided: ${escapeHtml(l.voidReason || '')}</small>` : ''}</td>
+        <td class="inv-num">${moneyText(l.type === 'out' ? l.outCost || 0 : l.inputCost || 0)}</td>
+        <td class="no-print">${voided ? '' : `<button type="button" class="sa-btn" onclick="voidFlockLog('${escapeHtml(l.id)}')">Void</button>`}</td>
+      </tr>`;
+    }).join('') : '<tr><td class="inv-empty" colspan="4">No records yet.</td></tr>';
+    viewingFlock.logs = logs;
+  } catch (error) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="4">Could not load: ${escapeHtml(error.message)}</td></tr>`;
+  }
+}
+
+// A record entered by mistake: everything it changed goes back
+async function voidFlockLog(logId) {
+  const f = viewingFlock;
+  const l = f && (f.logs || []).find(x => x.id === logId);
+  if (!l || l.status === 'Voided') return;
+  if (!navigator.onLine) return alert("Voiding a record needs an internet connection, so it can't be voided twice.");
+  const reason = prompt(`Void this record from ${l.day}?\n\nThe birds, feed, medicine${l.type === 'out' || l.eggQty ? ' and the products it added to stock' : ''} go back to how they were.\n\nReason:`, 'Entered by mistake');
+  if (reason === null) return;
+  const inc = firebase.firestore.FieldValue.increment;
+  const stamp = () => ({ date: firebase.firestore.Timestamp.now(), user: loggedInUser || 'Admin', tenantId: currentTenantId() });
+  try {
+    const logRef = db.collection('flockLogs').doc(logId);
+    const flockRef = db.collection('flocks').doc(l.flockId);
+    await db.runTransaction(async tx => {
+      const fresh = await tx.get(logRef);
+      if (!fresh.exists || fresh.data().status === 'Voided') throw new Error('This record has already been voided.');
+      tx.update(logRef, { status: 'Voided', voidReason: reason.trim(), voidedBy: loggedInUser, voidedAt: firebase.firestore.FieldValue.serverTimestamp() });
+      if (l.type === 'out') {
+        const back = { alive: inc(l.birds), birdsOut: inc(-l.birds), costOpen: inc(l.outCost || 0), outKg: inc(-(l.kg || 0)) };
+        if (l.closedFlock) back.status = 'Active';
+        tx.update(flockRef, back);
+        if (l.productQty > 0) {
+          tx.update(db.collection('products').doc(l.productSku), { stock: inc(-l.productQty) });
+          tx.set(db.collection('stockLog').doc(), Object.assign({ type: `Voided: from flock ${l.flockName}`, sku: l.productSku, itemName: l.productName, change: -l.productQty, branch: l.branch }, stamp()));
+        }
+      } else {
+        const lost = (l.deaths || 0) + (l.culls || 0);
+        const back = { alive: inc(lost), deaths: inc(-lost), inputCost: inc(-(l.inputCost || 0)), costOpen: inc(-(l.toFlock || 0)), feedKg: inc(-(l.feedKg || 0)) };
+        if (l.eggsGood || l.eggsBroken) { back.eggsGood = inc(-(l.eggsGood || 0)); back.eggsBroken = inc(-(l.eggsBroken || 0)); }
+        tx.update(flockRef, back);
+        (l.materials || []).forEach(m => {
+          tx.update(db.collection('materials').doc(m.materialId), { stock: inc(m.qty) });
+          tx.set(db.collection('materialLog').doc(), Object.assign({ materialId: m.materialId, name: m.name, unit: m.unit, branch: l.branch, type: `Voided: flock ${l.flockName}`, change: cleanQty(m.qty), unitCost: m.unitCost || 0, ref: l.day }, stamp()));
+        });
+        if (l.eggQty > 0) {
+          tx.update(db.collection('products').doc(l.eggProductSku), { stock: inc(-l.eggQty) });
+          tx.set(db.collection('stockLog').doc(), Object.assign({ type: `Voided: eggs from flock ${l.flockName}`, sku: l.eggProductSku, itemName: f.eggProductName || '', change: -l.eggQty, branch: l.branch }, stamp()));
+        }
+      }
+    });
+    await loadProduction();
+    const again = prodFlocks.find(x => x.id === l.flockId);
+    if (again) openFlockDetails(again.id);
+  } catch (error) {
+    alert("Not voided: " + error.message);
+  }
 }

@@ -1122,11 +1122,12 @@
 
       <div id="view-production" style="display: none;">
         <div class="header no-print">
-          <h1>🏭 Production</h1>
+          <h1 id="prodTitle">🏭 Production</h1>
           <div class="hist-ranges" id="prodTabs">
             <button type="button" data-tab="runs" aria-pressed="true" onclick="showProdTab('runs')">Batches made</button>
             <button type="button" data-tab="recipes" aria-pressed="false" onclick="showProdTab('recipes')">Recipes</button>
-            <button type="button" data-tab="materials" aria-pressed="false" onclick="showProdTab('materials')">Raw materials</button>
+            <button type="button" data-tab="flocks" aria-pressed="false" onclick="showProdTab('flocks')" style="display: none;">Flocks</button>
+            <button type="button" data-tab="materials" aria-pressed="false" onclick="showProdTab('materials')" id="prodMatTabBtn">Raw materials</button>
           </div>
         </div>
         <p id="prodError" class="load-error no-print" role="alert" style="display: none;"></p>
@@ -1172,6 +1173,122 @@
           </div>
         </div>
 
+        <div id="prod-flocks" style="display: none;">
+          <div class="inv-totals">
+            <div><span>Active flocks</span><strong id="flock-count">0</strong></div>
+            <div><span>Birds alive</span><strong id="flock-alive">0</strong></div>
+            <div><span>Cost on the birds</span><strong id="flock-value">0.00</strong></div>
+          </div>
+          <div class="inv-filters no-print">
+            <button type="button" class="btn-primary" onclick="openFlockModal()">+ New flock</button>
+            <label class="hr-check"><input type="checkbox" id="flockShowClosed" onchange="renderFlocks()"> Show closed flocks</label>
+          </div>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th class="inv-item">Flock</th><th class="inv-num">Age</th><th class="inv-num">Birds</th><th class="inv-num">Deaths</th><th class="inv-num">Feed used</th><th class="inv-num">Eggs / weight</th><th class="inv-num">Cost on flock</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="flocksBody"><tr><td class="inv-empty" colspan="8">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="flockModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="flockTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="flockTitle">New flock</h2>
+            <div class="form-pair">
+              <div class="form-group"><label for="flockName">Name</label><input type="text" id="flockName" maxlength="60" placeholder="e.g. House 2, December"></div>
+              <div class="form-group"><label for="flockType">Birds</label><select id="flockType" onchange="flockTypeChanged()"><option value="broiler">Broilers (meat)</option><option value="layer">Layers (eggs)</option></select></div>
+            </div>
+            <div class="form-pair">
+              <div class="form-group"><label for="flockPlaced">Day placed</label><input type="date" id="flockPlaced"></div>
+              <div class="form-group"><label for="flockBirds">Birds placed</label><input type="number" id="flockBirds" min="1" step="1" placeholder="e.g. 500"></div>
+            </div>
+            <div class="form-pair">
+              <div class="form-group"><label for="flockCost">Total cost of the chicks</label><input type="number" id="flockCost" min="0" step="0.01"></div>
+              <div class="form-group"><label for="flockPaidFrom">Paid from</label>
+                <select id="flockPaidFrom" onchange="flockTypeChanged()">
+                  <option value="Bank">Bank / EcoCash</option>
+                  <option value="Till">Cash from this branch's till</option>
+                  <option value="Creditors">Not paid yet: owe the supplier (Creditors)</option>
+                  <option value="None">Don't record a payment</option>
+                </select></div>
+            </div>
+            <div class="form-group" id="flockSupplierRow" style="display: none;"><label for="flockSupplier">Supplier</label><input type="text" id="flockSupplier" maxlength="80"></div>
+            <div class="form-pair" id="flockEggRow" style="display: none;">
+              <div class="form-group"><label for="flockEggProduct">Eggs go into (till product)</label><select id="flockEggProduct" onchange="newProductInto('flockEggProduct', 'Eggs tray of 30', 'Choose the egg product...')"></select></div>
+              <div class="form-group"><label for="flockEggsPer">Eggs in one of it</label><input type="number" id="flockEggsPer" min="1" step="1" value="30"><small>30 for a tray, 12 for a dozen, 1 for single eggs.</small></div>
+            </div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="document.getElementById('flockModal').style.display = 'none'">Cancel</button>
+              <button type="button" class="btn-primary" id="saveFlockBtn" onclick="saveFlock()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="dailyModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="dailyTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="dailyTitle">Daily record</h2>
+            <p id="dailyNow"></p>
+            <div class="form-pair">
+              <div class="form-group"><label for="dailyDate">Day</label><input type="date" id="dailyDate"></div>
+              <div class="form-group"><label for="dailyDeaths">Died</label><input type="number" id="dailyDeaths" min="0" step="1" value="0" oninput="dailyPreview()"></div>
+            </div>
+            <div class="form-pair">
+              <div class="form-group"><label for="dailyCulls">Culled (removed sick or weak)</label><input type="number" id="dailyCulls" min="0" step="1" value="0" oninput="dailyPreview()"></div>
+              <div class="form-group" id="dailyWeightRow"><label for="dailyWeight">Average weight (grams, optional)</label><input type="number" id="dailyWeight" min="0" step="1" placeholder="e.g. 1450"></div>
+            </div>
+            <div class="form-pair" id="dailyEggRow" style="display: none;">
+              <div class="form-group"><label for="dailyEggs">Good eggs collected</label><input type="number" id="dailyEggs" min="0" step="1" oninput="dailyPreview()"></div>
+              <div class="form-group"><label for="dailyBroken">Broken / cracked</label><input type="number" id="dailyBroken" min="0" step="1"></div>
+            </div>
+            <label>Feed and medicine used</label>
+            <div id="dailyLines"></div>
+            <button type="button" class="pos-back-btn" onclick="addDailyLine()">+ Add feed or medicine</button>
+            <p id="dailyPreview" class="restock-summary" style="margin-top: 10px;"></p>
+            <div class="form-group"><label for="dailyNotes">Notes (optional)</label><input type="text" id="dailyNotes" maxlength="200" placeholder="e.g. Newcastle vaccine given"></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="document.getElementById('dailyModal').style.display = 'none'">Cancel</button>
+              <button type="button" class="btn-primary" id="saveDailyBtn" onclick="saveFlockDaily()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="outModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="outTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="outTitle">Birds out</h2>
+            <p id="outNow"></p>
+            <div class="form-pair">
+              <div class="form-group"><label for="outBirds">How many birds</label><input type="number" id="outBirds" min="1" step="1" oninput="outPreview()"></div>
+              <div class="form-group"><label for="outKind">What happened</label>
+                <select id="outKind" onchange="outPreview()">
+                  <option value="slaughtered">Slaughtered (dressed)</option>
+                  <option value="sold">Sold live</option>
+                  <option value="other">Other (given away, eaten at home)</option>
+                </select></div>
+            </div>
+            <div class="form-pair">
+              <div class="form-group"><label for="outProduct">They go into (till product)</label><select id="outProduct" onchange="outProductChosen()"></select></div>
+              <div class="form-group"><label for="outKg" id="outKgLabel">Total weight (kg), optional</label><input type="number" id="outKg" min="0" step="any" oninput="outPreview()"></div>
+            </div>
+            <p id="outPreview" class="restock-summary"></p>
+            <div class="form-group"><label for="outNotes">Notes (optional)</label><input type="text" id="outNotes" maxlength="200" placeholder="e.g. Sold to Mbare market"></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="document.getElementById('outModal').style.display = 'none'">Cancel</button>
+              <button type="button" class="btn-primary" id="saveOutBtn" onclick="saveFlockOut()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="flockDetailModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="flockDetailTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box flock-detail-box">
+            <h2 id="flockDetailTitle">Flock</h2>
+            <div id="flockDetailSummary"></div>
+            <div class="table-scroll-container" style="max-height: 45vh;">
+              <table class="audit-table"><thead><tr><th>Day</th><th>Record</th><th class="inv-num">Cost</th><th class="no-print"></th></tr></thead><tbody id="flockLogBody"></tbody></table>
+            </div>
+            <div class="sale-modal-actions"><button type="button" class="pos-back-btn" onclick="document.getElementById('flockDetailModal').style.display = 'none'">Close</button></div>
+          </div>
+        </div>
+
         <div id="prod-materials" style="display: none;">
           <div class="inv-totals">
             <div><span>Materials</span><strong id="mat-count">0</strong></div>
@@ -1198,6 +1315,8 @@
               <div class="form-group"><label for="matUnit">Counted in</label><select id="matUnit"></select></div>
               <div class="form-group"><label for="matLow">Warn when it falls to</label><input type="number" id="matLow" min="0" step="any" placeholder="0"></div>
             </div>
+            <div class="form-group" id="matKindRow" style="display: none;"><label for="matKind">Type</label>
+              <select id="matKind"><option value="feed">Feed</option><option value="medicine">Medicine / vaccine</option><option value="other">Other (litter, disinfectant...)</option></select></div>
             <div class="form-pair" id="matOpeningRow">
               <div class="form-group"><label for="matOpening">Stock you have now</label><input type="number" id="matOpening" min="0" step="any" placeholder="0"></div>
               <div class="form-group"><label for="matOpeningCost">Cost per unit</label><input type="number" id="matOpeningCost" min="0" step="any" placeholder="0.00"></div>
@@ -2393,6 +2512,7 @@
                 <select id="saEditProduction">
                   <option value="">Off</option>
                   <option value="manufacturing">On: manufacturing (detergents, soap, juice...)</option>
+                  <option value="poultry">On: poultry farm (broilers, layers)</option>
                 </select></div>
               <div class="sa-full"><label for="saEditNotes">Internal notes (not shown to the shop)</label><textarea id="saEditNotes" rows="3"></textarea></div>
             </div>

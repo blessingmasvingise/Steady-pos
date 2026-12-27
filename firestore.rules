@@ -76,7 +76,8 @@ service cloud.firestore {
                       'debtors', 'finance', 'transfers', 'settings',
                       'stockLog', 'creditors', 'quotes',
                       'employees', 'payslips', 'leave',
-                      'materials', 'materialLog', 'recipes', 'productionRuns'];
+                      'materials', 'materialLog', 'recipes', 'productionRuns',
+                      'flocks', 'flockLogs'];
     }
 
     // ---------- Client shop accounts ----------

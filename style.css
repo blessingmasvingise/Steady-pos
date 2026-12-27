@@ -736,3 +736,5 @@ dialog.sa-dialog { margin: auto; }
 .run-line .run-mat small, #view-production td small { display: block; color: var(--text-muted); font-weight: normal; }
 .run-line .run-unit { width: 36px; color: var(--text-muted); }
 #recLines .rl-mat { flex: 2; min-width: 0; }
+.flock-detail-box { max-width: 760px; }
+#dailyLines .fl-mat { flex: 2; min-width: 0; }
