@@ -520,6 +520,10 @@ function applyPlanToUI() {
   if (creditTab) creditTab.classList.toggle('plan-locked', !planAllows('credit'));
   const waTab = document.getElementById('tab-set-whatsapp');
   if (waTab) waTab.classList.toggle('plan-locked', !planAllows('whatsapp'));
+  const prodNav = document.getElementById('nav-production');
+  if (prodNav) prodNav.style.display = canOpenProduction() ? 'block' : 'none';
+  const prodView = document.getElementById('view-production');
+  if (prodView && prodView.style.display === 'block' && !canOpenProduction() && typeof switchView === 'function') switchView('pos');
 
   const tender = document.getElementById('tenderType');
   if (tender) {
@@ -1675,6 +1679,7 @@ function branchChanged() {
   else if (document.getElementById('view-quotes').style.display === 'block') loadQuotes();
   else if (document.getElementById('view-reports').style.display === 'block' && currentReport !== 'branches') loadReport();
   else if (document.getElementById('view-hr').style.display === 'block') loadHR();
+  else if (document.getElementById('view-production').style.display === 'block') loadProduction();
 }
 
 // ==========================================
@@ -6107,7 +6112,7 @@ function saRender() {
     return `<tr>
       <td><div class="sa-name">${escapeHtml(t.businessName || '(no name)')}</div><div class="sa-meta">${contact}</div>${notes}</td>
       <td data-label="Status"><span class="sa-badge ${escapeHtml(t.status)}">${escapeHtml(SA_STATUS_LABEL[t.status] || t.status)}</span></td>
-      <td data-label="Plan">${escapeHtml(planLabel(t))}</td>
+      <td data-label="Plan">${escapeHtml(planLabel(t))}${t.production ? '<div class="sa-meta">🏭 Production</div>' : ''}</td>
       <td data-label="Paid until" class="${late ? 'sa-late' : ''}">${when}${late ? `<div class="sa-meta sa-late">${lateNote}</div>` : ''}<div class="sa-meta" data-last-paid="${id}"></div></td>
       <td data-label="Registered">${saFmtDate(t.createdAt)}<div class="sa-meta">Seen: ${saFmtAgo(t.lastSeenAt)}</div></td>
       <td class="sa-actions">${actions}</td>
@@ -6158,6 +6163,7 @@ function saOpenEdit(id) {
   document.getElementById('saEditPaidUntil').value = saDateInput(t.paidUntil);
   document.getElementById('saEditReason').value = t.suspendedReason || '';
   document.getElementById('saEditNotes').value = t.notes || '';
+  document.getElementById('saEditProduction').value = t.production || '';
   saToggleReason();
   document.getElementById('saEditDialog').showModal();
 }
@@ -6175,6 +6181,7 @@ async function saSaveEdit(event) {
     status: status,
     paidUntil: saTimestamp(document.getElementById('saEditPaidUntil').value),
     billingExempt: document.getElementById('saEditExempt').checked,
+    production: document.getElementById('saEditProduction').value,
     notes: document.getElementById('saEditNotes').value.trim()
   }, saStamp());
   const plan = document.getElementById('saEditPlan').value;
@@ -8342,4 +8349,711 @@ async function saSaveRecord(event) {
   } finally {
     btn.disabled = false;
   }
+}
+
+// ==========================================
+// PRODUCTION (manufacturing, e.g. detergents): raw materials, recipes and production batches
+// ==========================================
+// Switched on per shop by Steady Core in Super Admin (tenants.production = 'manufacturing').
+// Admins and Managers only. Everything belongs to a branch: the place where it is made.
+//   materials       raw materials and packaging, with stock and average cost per unit
+//   materialLog     every change to a material's stock (received, used, corrected)
+//   recipes         what one batch uses and how many finished items it makes
+//   productionRuns  each batch made: materials out, finished products into stock at their real cost
+// Finished products are ordinary products, sold at the till as usual.
+
+const MATERIAL_UNITS = ['kg', 'g', 'L', 'ml', 'Pcs'];
+let prodTab = 'runs';
+let prodMaterials = [];
+let prodRecipes = [];
+let prodRuns = [];
+let prodProducts = [];   // the branch's products (finished goods come out as these)
+let prodLoadId = 0;
+let editingMaterial = null;
+let receivingMaterial = null;
+let editingRecipe = null;
+let viewingRun = null;
+
+function productionMode() {
+  return (currentTenant && currentTenant.production) || '';
+}
+
+function canOpenProduction() {
+  return productionMode() === 'manufacturing' && canManageStock();
+}
+
+function prodBranch() {
+  return document.getElementById('activeBranch').value;
+}
+
+const prodQty = n => cleanQty(n).toLocaleString(undefined, { maximumFractionDigits: 3 });
+
+// ---------- The sums (no screen code, so they can be checked on their own) ----------
+// What a recipe needs for a number of batches, what that costs, and what each finished item costs
+function recipeNeeds(recipe, batches, materials) {
+  return (recipe.ingredients || []).map(ing => {
+    const m = materials.find(x => x.id === ing.materialId);
+    const qty = cleanQty((Number(ing.qty) || 0) * batches);
+    const unitCost = m ? Number(m.cost) || 0 : 0;
+    return { materialId: ing.materialId, name: m ? m.name : (ing.name || 'Missing material'), unit: m ? m.unit : (ing.unit || ''),
+      qty, unitCost, cost: roundMoney(qty * unitCost), inStock: m ? cleanQty(m.stock) : 0, missing: !m };
+  });
+}
+
+function batchCost(lines) {
+  return roundMoney(lines.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0));
+}
+
+// New average cost when stock arrives at a different price
+function averageCost(oldStock, oldCost, addQty, addUnitCost) {
+  const have = Math.max(0, Number(oldStock) || 0);
+  const total = have + addQty;
+  if (total <= 0) return roundTo4(addUnitCost);
+  return roundTo4((have * (Number(oldCost) || 0) + addQty * addUnitCost) / total);
+}
+
+function roundTo4(n) {
+  return Math.round((Number(n) || 0) * 10000) / 10000;
+}
+
+function prodDate(v) {
+  return v && v.toDate ? v.toDate() : (v ? new Date(v) : null);
+}
+
+// ---------- Opening the screen ----------
+function openProduction() {
+  if (!document.getElementById('prodStartDate').value) setDateRange('prod', 29, 0);
+  showProdTab(prodTab);
+}
+
+function showProdTab(tab) {
+  prodTab = tab;
+  ['runs', 'recipes', 'materials'].forEach(t => {
+    document.getElementById('prod-' + t).style.display = t === tab ? 'block' : 'none';
+    const b = document.querySelector(`#prodTabs [data-tab="${t}"]`);
+    if (b) b.setAttribute('aria-pressed', String(t === tab));
+  });
+  loadProduction();
+}
+
+async function loadProduction() {
+  const loadId = ++prodLoadId;
+  showLoadError('prodError', null);
+  const branch = prodBranch();
+  document.getElementById('prodHQNote').style.display = branch === 'HQ' ? '' : 'none';
+  try {
+    const tid = currentTenantId();
+    const mine = d => branch === 'HQ' || d.branch === branch;
+    const start = document.getElementById('prodStartDate').value;
+    const end = document.getElementById('prodEndDate').value;
+    let runsQ = db.collection('productionRuns').where('tenantId', '==', tid);
+    const [mats, recs, runs, prods] = await Promise.all([
+      db.collection('materials').where('tenantId', '==', tid).get(),
+      db.collection('recipes').where('tenantId', '==', tid).get(),
+      runsQ.get(),
+      branch === 'HQ' ? Promise.resolve({ docs: [] }) : db.collection('products').where('tenantId', '==', tid).where('branch', '==', branch).get()
+    ]);
+    if (loadId !== prodLoadId) return;
+    const list = snap => snap.docs.map(d => Object.assign({ id: d.id }, d.data({ serverTimestamps: 'estimate' })));
+    prodMaterials = list(mats).filter(mine).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    prodRecipes = list(recs).filter(r => mine(r) && !r.archived).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    const from = start ? new Date(start + 'T00:00:00') : null;
+    const to = end ? new Date(end + 'T23:59:59.999') : null;
+    prodRuns = list(runs).filter(r => mine(r) && (!from || prodDate(r.date) >= from) && (!to || prodDate(r.date) <= to))
+      .sort((a, b) => (prodDate(b.date) || 0) - (prodDate(a.date) || 0));
+    prodProducts = prods.docs.map(d => Object.assign({ sku: d.id }, d.data())).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    markDateRange('prod', 'prodRanges');
+    renderMaterials();
+    renderRecipes();
+    renderRuns();
+  } catch (error) {
+    if (loadId !== prodLoadId) return;
+    showLoadError('prodError', error);
+  }
+}
+
+function needBranch(what) {
+  if (prodBranch() !== 'HQ') return false;
+  alert(`Choose the branch where the ${what} happens first (top of the menu). HQ only shows everything together.`);
+  return true;
+}
+
+// ---------- Raw materials ----------
+function renderMaterials() {
+  const term = document.getElementById('matSearch').value.trim().toLowerCase();
+  const rows = prodMaterials.filter(m => !term || String(m.name).toLowerCase().includes(term));
+  const value = prodMaterials.reduce((s, m) => s + Math.max(0, Number(m.stock) || 0) * (Number(m.cost) || 0), 0);
+  const low = prodMaterials.filter(m => Number(m.stock) <= (Number(m.lowLevel) || 0));
+  document.getElementById('mat-count').textContent = prodMaterials.length;
+  document.getElementById('mat-value').textContent = moneyText(value);
+  document.getElementById('mat-low').textContent = low.length;
+  const isHQ = prodBranch() === 'HQ';
+  document.getElementById('materialsBody').innerHTML = rows.length ? rows.map(m => {
+    const lowNow = Number(m.stock) <= (Number(m.lowLevel) || 0);
+    return `<tr>
+      <td class="inv-item" data-label="Material"><strong>${escapeHtml(m.name)}</strong>${isHQ ? `<small>${escapeHtml(m.branch)}</small>` : ''}</td>
+      <td class="inv-num" data-label="In stock"><span class="${Number(m.stock) < 0 ? 'money-out' : ''}">${prodQty(m.stock)} ${escapeHtml(m.unit)}</span>${lowNow ? ' <span class="q-badge q-expired">Low</span>' : ''}</td>
+      <td class="inv-num" data-label="Cost per unit">${moneyText(Number(m.cost) || 0)} / ${escapeHtml(m.unit)}</td>
+      <td class="inv-num" data-label="Value">${moneyText(Math.max(0, Number(m.stock) || 0) * (Number(m.cost) || 0))}</td>
+      <td class="inv-actions no-print" data-label="Actions">
+        <button type="button" class="inv-restock" onclick="openReceiveMaterial('${escapeHtml(m.id)}')">+ Received</button>
+        <button type="button" onclick="correctMaterial('${escapeHtml(m.id)}')">Count</button>
+        <button type="button" onclick="openMaterialModal('${escapeHtml(m.id)}')">Edit</button>
+        <button type="button" onclick="openMaterialHistory('${escapeHtml(m.id)}')">History</button>
+      </td>
+    </tr>`;
+  }).join('') : `<tr><td class="inv-empty" colspan="5">${prodMaterials.length ? 'No materials match.' : 'No raw materials yet. Press "+ Add material" (e.g. sulphonic acid, caustic soda, SLES, perfume, 750 ml bottles, labels).'}</td></tr>`;
+}
+
+function openMaterialModal(id) {
+  if (!id && needBranch('material is kept')) return;
+  editingMaterial = id ? prodMaterials.find(m => m.id === id) : null;
+  const m = editingMaterial;
+  document.getElementById('materialTitle').textContent = m ? `Edit: ${m.name}` : `Add raw material (${prodBranch()})`;
+  document.getElementById('matName').value = m ? m.name : '';
+  document.getElementById('matUnit').innerHTML = MATERIAL_UNITS.map(u => `<option value="${u}">${u}</option>`).join('');
+  document.getElementById('matUnit').value = m ? m.unit : 'kg';
+  document.getElementById('matUnit').disabled = !!m && Number(m.stock) !== 0; // changing the unit of stock already counted would make it wrong
+  document.getElementById('matLow').value = m ? (Number(m.lowLevel) || 0) : '';
+  document.getElementById('matOpeningRow').style.display = m ? 'none' : '';
+  document.getElementById('matOpening').value = '';
+  document.getElementById('matOpeningCost').value = '';
+  document.getElementById('materialModal').style.display = 'flex';
+  document.getElementById('matName').focus();
+}
+
+function closeMaterialModal() {
+  document.getElementById('materialModal').style.display = 'none';
+}
+
+async function saveMaterial() {
+  const name = document.getElementById('matName').value.trim();
+  const unit = document.getElementById('matUnit').value;
+  const low = Number(document.getElementById('matLow').value) || 0;
+  if (!name) return alert("Enter the material's name.");
+  if (!MATERIAL_UNITS.includes(unit)) return alert("Choose the unit.");
+  if (low < 0) return alert("The low-stock level can't be below 0.");
+  const branch = editingMaterial ? editingMaterial.branch : prodBranch();
+  if (prodMaterials.some(m => m.id !== (editingMaterial && editingMaterial.id) && m.branch === branch && m.name.toLowerCase() === name.toLowerCase())) {
+    return alert(`There is already a material called "${name}" here.`);
+  }
+  const btn = document.getElementById('saveMaterialBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    if (editingMaterial) {
+      batch.update(db.collection('materials').doc(editingMaterial.id), { name, unit, lowLevel: low, updatedBy: loggedInUser, updatedAt: timeNow() });
+    } else {
+      const opening = cleanQty(Number(document.getElementById('matOpening').value) || 0);
+      const openingCost = Number(document.getElementById('matOpeningCost').value) || 0;
+      if (opening < 0 || openingCost < 0) { btn.disabled = false; return alert("Opening stock and cost can't be below 0."); }
+      if (opening > 0 && !(openingCost > 0) && !confirm("No cost per unit was entered, so this stock will count as free in the batch costs. Save anyway?")) { btn.disabled = false; return; }
+      const ref = db.collection('materials').doc();
+      batch.set(ref, { name, unit, lowLevel: low, stock: opening, cost: roundTo4(openingCost), branch, tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow() });
+      if (opening > 0) logMaterial(batch, { id: ref.id, name, unit, branch }, 'Opening stock', opening, openingCost, '');
+    }
+    await commitOrQueue(batch, `Material "${name}"`);
+    closeMaterialModal();
+    loadProduction();
+  } catch (error) {
+    alert("The material was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function logMaterial(batch, m, type, change, unitCost, ref) {
+  batch.set(db.collection('materialLog').doc(), {
+    materialId: m.id, name: m.name, unit: m.unit, branch: m.branch, type, change: cleanQty(change),
+    unitCost: roundTo4(unitCost), ref: ref || '', date: firebase.firestore.Timestamp.now(),
+    user: loggedInUser || 'Admin', tenantId: currentTenantId()
+  });
+}
+
+function openReceiveMaterial(id) {
+  receivingMaterial = prodMaterials.find(m => m.id === id);
+  if (!receivingMaterial) return;
+  const m = receivingMaterial;
+  document.getElementById('recvTitle').textContent = `Received: ${m.name}`;
+  document.getElementById('recvNow').textContent = `In stock now: ${prodQty(m.stock)} ${m.unit}, average cost ${moneyText(Number(m.cost) || 0)} per ${m.unit}.`;
+  document.getElementById('recvUnit').textContent = m.unit;
+  document.getElementById('recvQty').value = '';
+  document.getElementById('recvTotal').value = '';
+  document.getElementById('recvSupplier').value = '';
+  document.getElementById('recvPaidFrom').value = 'Bank';
+  receivePreview();
+  document.getElementById('receiveMaterialModal').style.display = 'flex';
+  document.getElementById('recvQty').focus();
+}
+
+function receivePreview() {
+  const m = receivingMaterial;
+  const qty = Number(document.getElementById('recvQty').value) || 0;
+  const total = Number(document.getElementById('recvTotal').value) || 0;
+  document.getElementById('recvSupplierRow').style.display = document.getElementById('recvPaidFrom').value === 'Creditors' ? '' : 'none';
+  document.getElementById('recvPreview').textContent = qty > 0 && total > 0
+    ? `${moneyText(total / qty)} per ${m.unit}. New average cost: ${moneyText(averageCost(m.stock, m.cost, qty, total / qty))} per ${m.unit}.` : '';
+}
+
+async function saveReceiveMaterial() {
+  const m = receivingMaterial;
+  const qty = cleanQty(Number(document.getElementById('recvQty').value) || 0);
+  const total = roundMoney(Number(document.getElementById('recvTotal').value) || 0);
+  const paidFrom = document.getElementById('recvPaidFrom').value;
+  const supplier = document.getElementById('recvSupplier').value.trim();
+  if (!(qty > 0)) return alert(`Enter how many ${m.unit} arrived.`);
+  if (total < 0) return alert("The total cost can't be below 0.");
+  if (paidFrom === 'Creditors' && !supplier) return alert("Enter the supplier's name, so the bill goes to Creditors.");
+  if (paidFrom === 'Till' && m.branch === 'HQ') return alert("Cash comes out of a branch's till.");
+  const unitCost = qty > 0 ? total / qty : 0;
+  const btn = document.getElementById('saveReceiveBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('materials').doc(m.id), {
+      stock: firebase.firestore.FieldValue.increment(qty),
+      cost: averageCost(m.stock, m.cost, qty, unitCost),
+      lastReceivedAt: timeNow()
+    });
+    logMaterial(batch, m, 'Received', qty, unitCost, supplier);
+    const description = `Raw material: ${prodQty(qty)} ${m.unit} ${m.name}${supplier ? ' from ' + supplier : ''}`;
+    if (total > 0 && (paidFrom === 'Bank' || paidFrom === 'Till')) {
+      batch.set(db.collection('finance').doc(), {
+        date: timeNow(), type: 'Inventory Purchase', amount: total, paidFrom, description,
+        branch: m.branch, tenantId: currentTenantId(), user: loggedInUser || 'Admin'
+      });
+    } else if (total > 0 && paidFrom === 'Creditors') {
+      const due = new Date(Date.now() + 30 * 86400000);
+      batch.set(db.collection('creditors').doc(), {
+        supplier, phone: '', reference: '', category: 'Stock', description, total, balance: total, paid: 0, branch: m.branch,
+        billDate: firebase.firestore.Timestamp.now(), dueDate: firebase.firestore.Timestamp.fromDate(due),
+        status: 'Active', tenantId: currentTenantId(), createdBy: loggedInUser, createdAt: timeNow()
+      });
+    }
+    await commitOrQueue(batch, `${m.name} received`);
+    document.getElementById('receiveMaterialModal').style.display = 'none';
+    loadProduction();
+  } catch (error) {
+    alert("Not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function correctMaterial(id) {
+  const m = prodMaterials.find(x => x.id === id);
+  if (!m) return;
+  const text = prompt(`Count ${m.name} and enter how many ${m.unit} there really are.\n\nThe app thinks there are ${prodQty(m.stock)} ${m.unit}.`, '');
+  if (text === null || text.trim() === '') return;
+  const count = cleanQty(Number(text));
+  if (!(count >= 0)) return alert("Enter 0 or more.");
+  const change = cleanQty(count - (Number(m.stock) || 0));
+  if (!change) return alert("That's what the app already has. Nothing changed.");
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('materials').doc(m.id), { stock: firebase.firestore.FieldValue.increment(change) });
+    logMaterial(batch, m, 'Count correction', change, Number(m.cost) || 0, '');
+    await commitOrQueue(batch, `${m.name} count`);
+    loadProduction();
+  } catch (error) {
+    alert("Not saved: " + error.message);
+  }
+}
+
+async function openMaterialHistory(id) {
+  const m = prodMaterials.find(x => x.id === id);
+  if (!m) return;
+  document.getElementById('matHistoryTitle').textContent = `${m.name}: stock history`;
+  const body = document.getElementById('matHistoryBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="4">Loading...</td></tr>';
+  document.getElementById('matHistoryModal').style.display = 'flex';
+  try {
+    const snap = await db.collection('materialLog').where('tenantId', '==', currentTenantId()).where('materialId', '==', id).get();
+    const rows = snap.docs.map(d => d.data()).sort((a, b) => (prodDate(b.date) || 0) - (prodDate(a.date) || 0)).slice(0, 50);
+    body.innerHTML = rows.length ? rows.map(r => `<tr>
+      <td>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''}</td>
+      <td>${escapeHtml(r.type)}${r.ref ? `<small>${escapeHtml(r.ref)}</small>` : ''}</td>
+      <td class="inv-num"><b class="${r.change < 0 ? 'money-out' : ''}">${r.change > 0 ? '+' : ''}${prodQty(r.change)} ${escapeHtml(r.unit || m.unit)}</b></td>
+      <td>${escapeHtml(r.user || '')}</td></tr>`).join('') : '<tr><td class="inv-empty" colspan="4">Nothing yet.</td></tr>';
+  } catch (error) {
+    body.innerHTML = `<tr><td class="inv-empty" colspan="4">Could not load: ${escapeHtml(error.message)}</td></tr>`;
+  }
+}
+
+// ---------- Recipes ----------
+function renderRecipes() {
+  const isHQ = prodBranch() === 'HQ';
+  document.getElementById('recipesBody').innerHTML = prodRecipes.length ? prodRecipes.map(r => {
+    const mats = prodMaterials.filter(m => m.branch === r.branch);
+    const lines = recipeNeeds(r, 1, mats);
+    const cost = batchCost(lines);
+    const perUnit = Number(r.outputQty) > 0 ? cost / Number(r.outputQty) : 0;
+    const product = r.productName || '';
+    return `<tr>
+      <td class="inv-item" data-label="Recipe"><strong>${escapeHtml(r.name)}</strong>${isHQ ? `<small>${escapeHtml(r.branch)}</small>` : ''}</td>
+      <td data-label="Makes">${prodQty(r.outputQty)} × ${escapeHtml(product)}</td>
+      <td class="hist-items" data-label="Uses">${escapeHtml(lines.map(l => `${prodQty(l.qty)} ${l.unit} ${l.name}`).join(', '))}${lines.some(l => l.missing) ? ' <span class="money-out">(a material was deleted)</span>' : ''}</td>
+      <td class="inv-num" data-label="Cost a batch">${moneyText(cost)}<small>${moneyText(perUnit)} each</small></td>
+      <td class="inv-actions no-print" data-label="Actions">
+        <button type="button" class="inv-restock" onclick="openRunModal('${escapeHtml(r.id)}')">Make batch</button>
+        <button type="button" onclick="openRecipeModal('${escapeHtml(r.id)}')">Edit</button>
+        <button type="button" class="inv-delete" onclick="archiveRecipe('${escapeHtml(r.id)}')">Remove</button>
+      </td>
+    </tr>`;
+  }).join('') : '<tr><td class="inv-empty" colspan="5">No recipes yet. Add your raw materials first, then press "+ Add recipe".</td></tr>';
+}
+
+function openRecipeModal(id) {
+  if (!id && needBranch('production')) return;
+  editingRecipe = id ? prodRecipes.find(r => r.id === id) : null;
+  const r = editingRecipe;
+  const branch = r ? r.branch : prodBranch();
+  if (branch !== prodBranch()) return alert(`This recipe belongs to ${branch}. Choose that branch to edit it.`);
+  const mats = prodMaterials.filter(m => m.branch === branch);
+  if (!mats.length) return alert("Add the raw materials first (Raw materials tab), then the recipe.");
+  document.getElementById('recipeTitle').textContent = r ? `Edit recipe: ${r.name}` : 'Add recipe';
+  document.getElementById('recName').value = r ? r.name : '';
+  document.getElementById('recOutputQty').value = r ? r.outputQty : '';
+  document.getElementById('recNotes').value = r ? r.notes || '' : '';
+  document.getElementById('recProduct').innerHTML = '<option value="">Choose the product it makes...</option>' +
+    prodProducts.map(p => `<option value="${escapeHtml(p.sku)}">${escapeHtml(p.name)} (${escapeHtml(p.unit || 'Pcs')})</option>`).join('') +
+    '<option value="__new">+ A new product...</option>';
+  document.getElementById('recProduct').value = r && prodProducts.some(p => p.sku === r.productSku) ? r.productSku : '';
+  renderRecipeLines(r ? r.ingredients : [{ materialId: '', qty: '' }]);
+  document.getElementById('recipeModal').style.display = 'flex';
+  document.getElementById('recName').focus();
+}
+
+function closeRecipeModal() {
+  document.getElementById('recipeModal').style.display = 'none';
+}
+
+function renderRecipeLines(lines) {
+  const mats = prodMaterials.filter(m => m.branch === prodBranch());
+  document.getElementById('recLines').innerHTML = lines.map((l, i) => `
+    <div class="pay-line" data-i="${i}">
+      <select class="rl-mat" onchange="recipePreview()">${'<option value="">Material...</option>' + mats.map(m => `<option value="${escapeHtml(m.id)}"${m.id === l.materialId ? ' selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.unit)})</option>`).join('')}</select>
+      <input type="number" class="rl-qty pl-amount" min="0" step="any" placeholder="How much" value="${l.qty === '' || l.qty === undefined ? '' : Number(l.qty)}" oninput="recipePreview()">
+      <button type="button" class="pos-back-btn pl-remove" aria-label="Remove" onclick="removeRecipeLine(${i})">✕</button>
+    </div>`).join('');
+  recipePreview();
+}
+
+function readRecipeLines() {
+  return Array.from(document.querySelectorAll('#recLines .pay-line')).map(row => ({
+    materialId: row.querySelector('.rl-mat').value, qty: cleanQty(Number(row.querySelector('.rl-qty').value) || 0)
+  }));
+}
+
+function addRecipeLine() {
+  renderRecipeLines(readRecipeLines().concat([{ materialId: '', qty: '' }]));
+}
+
+function removeRecipeLine(i) {
+  const lines = readRecipeLines();
+  lines.splice(i, 1);
+  renderRecipeLines(lines.length ? lines : [{ materialId: '', qty: '' }]);
+}
+
+function recipePreview() {
+  const lines = readRecipeLines().filter(l => l.materialId && l.qty > 0);
+  const cost = batchCost(recipeNeeds({ ingredients: lines }, 1, prodMaterials));
+  const out = Number(document.getElementById('recOutputQty').value) || 0;
+  document.getElementById('recPreview').textContent = lines.length
+    ? `Materials for one batch cost ${moneyText(cost)}${out > 0 ? `, so each item costs about ${moneyText(cost / out)}` : ''} (at today's average costs).` : '';
+}
+
+async function recipeProductChosen() {
+  const sel = document.getElementById('recProduct');
+  if (sel.value !== '__new') return;
+  sel.value = '';
+  const name = prompt("Name of the finished product, as it should appear at the till (e.g. Dishwashing liquid 750 ml):", document.getElementById('recName').value.trim());
+  if (!name || !name.trim()) return;
+  const priceText = prompt(`Selling price of one "${name.trim()}" at the till:`, '');
+  if (priceText === null) return;
+  const price = Number(priceText);
+  if (!(price >= 0)) return alert("Enter the selling price as a number.");
+  try {
+    await createProduct({ name: name.trim(), price: roundMoney(price), costPrice: 0, unit: 'Pcs', category: 'Production', barcode: '' }, 0, prodBranch(), 'Bank');
+    await loadProduction();
+    document.getElementById('recProduct').innerHTML = '<option value="">Choose the product it makes...</option>' +
+      prodProducts.map(p => `<option value="${escapeHtml(p.sku)}">${escapeHtml(p.name)} (${escapeHtml(p.unit || 'Pcs')})</option>`).join('') + '<option value="__new">+ A new product...</option>';
+    const made = prodProducts.find(p => p.name === name.trim());
+    if (made) document.getElementById('recProduct').value = made.sku;
+  } catch (error) {
+    alert("The product was not created: " + error.message);
+  }
+}
+
+async function saveRecipe() {
+  const name = document.getElementById('recName').value.trim();
+  const sku = document.getElementById('recProduct').value;
+  const outputQty = cleanQty(Number(document.getElementById('recOutputQty').value) || 0);
+  const ingredients = readRecipeLines().filter(l => l.materialId || l.qty);
+  const product = prodProducts.find(p => p.sku === sku);
+  if (!name) return alert("Enter the recipe's name (e.g. Dishwashing liquid, 100 L batch).");
+  if (!product) return alert("Choose the finished product this recipe makes.");
+  if (!(outputQty > 0)) return alert("Enter how many finished items one batch makes.");
+  if (!isMeasured(product.unit) && !Number.isInteger(outputQty)) return alert(`"${product.name}" is counted in whole items, so one batch must make a whole number.`);
+  if (!ingredients.length) return alert("Add at least one material.");
+  if (ingredients.some(l => !l.materialId || !(l.qty > 0))) return alert("Each line needs a material and an amount above 0, or remove the empty line.");
+  if (new Set(ingredients.map(l => l.materialId)).size !== ingredients.length) return alert("A material is listed twice. Put it on one line.");
+  const record = {
+    name, productSku: product.sku, productName: product.name, outputQty, notes: document.getElementById('recNotes').value.trim(),
+    ingredients: ingredients.map(l => { const m = prodMaterials.find(x => x.id === l.materialId); return { materialId: l.materialId, name: m.name, unit: m.unit, qty: l.qty }; }),
+    branch: editingRecipe ? editingRecipe.branch : prodBranch(), tenantId: currentTenantId()
+  };
+  const btn = document.getElementById('saveRecipeBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    if (editingRecipe) batch.update(db.collection('recipes').doc(editingRecipe.id), Object.assign(record, { updatedBy: loggedInUser, updatedAt: timeNow() }));
+    else batch.set(db.collection('recipes').doc(), Object.assign(record, { createdBy: loggedInUser, createdAt: timeNow() }));
+    await commitOrQueue(batch, `Recipe "${name}"`);
+    closeRecipeModal();
+    loadProduction();
+  } catch (error) {
+    alert("The recipe was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function archiveRecipe(id) {
+  const r = prodRecipes.find(x => x.id === id);
+  if (!r || !confirm(`Remove the recipe "${r.name}"? Batches already made keep their records.`)) return;
+  try {
+    const batch = db.batch();
+    batch.update(db.collection('recipes').doc(id), { archived: true, updatedBy: loggedInUser, updatedAt: timeNow() });
+    await commitOrQueue(batch, `Remove recipe "${r.name}"`);
+    loadProduction();
+  } catch (error) {
+    alert("Not removed: " + error.message);
+  }
+}
+
+// ---------- Making a batch ----------
+let runRecipe = null;
+
+function openRunModal(recipeId) {
+  if (needBranch('production')) return;
+  const recipes = prodRecipes.filter(r => r.branch === prodBranch());
+  if (!recipes.length) return alert("Add a recipe first (Recipes tab).");
+  const sel = document.getElementById('runRecipe');
+  sel.innerHTML = recipes.map(r => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)}</option>`).join('');
+  sel.value = recipeId && recipes.some(r => r.id === recipeId) ? recipeId : recipes[0].id;
+  document.getElementById('runBatches').value = '1';
+  document.getElementById('runRejected').value = '0';
+  document.getElementById('runNotes').value = '';
+  runRecipeChosen();
+  document.getElementById('runModal').style.display = 'flex';
+}
+
+function closeRunModal() {
+  document.getElementById('runModal').style.display = 'none';
+  runRecipe = null;
+}
+
+function runRecipeChosen() {
+  runRecipe = prodRecipes.find(r => r.id === document.getElementById('runRecipe').value);
+  runBatchesChanged();
+}
+
+// The materials and expected output follow the number of batches; both can then be changed to what really happened
+function runBatchesChanged() {
+  if (!runRecipe) return;
+  const n = Number(document.getElementById('runBatches').value) || 0;
+  const lines = recipeNeeds(runRecipe, n, prodMaterials);
+  document.getElementById('runLines').innerHTML = lines.map((l, i) => `
+    <div class="pay-line run-line" data-id="${escapeHtml(l.materialId)}">
+      <span class="run-mat">${escapeHtml(l.name)}<small>in stock ${prodQty(l.inStock)} ${escapeHtml(l.unit)}</small></span>
+      <input type="number" class="run-qty pl-amount" min="0" step="any" value="${l.qty}" oninput="runPreview()" aria-label="${escapeHtml(l.name)} used">
+      <span class="run-unit">${escapeHtml(l.unit)}</span>
+    </div>`).join('');
+  const expected = cleanQty((Number(runRecipe.outputQty) || 0) * n);
+  document.getElementById('runExpected').textContent = `${prodQty(expected)} × ${runRecipe.productName}`;
+  document.getElementById('runGood').value = expected;
+  runPreview();
+}
+
+function readRunLines() {
+  return Array.from(document.querySelectorAll('#runLines .run-line')).map(row => ({
+    materialId: row.getAttribute('data-id'), qty: cleanQty(Number(row.querySelector('.run-qty').value) || 0)
+  }));
+}
+
+function runLinesWithCost(lines) {
+  return lines.map(l => {
+    const m = prodMaterials.find(x => x.id === l.materialId);
+    return { materialId: l.materialId, name: m ? m.name : 'Missing material', unit: m ? m.unit : '', qty: l.qty,
+      unitCost: m ? Number(m.cost) || 0 : 0, inStock: m ? cleanQty(m.stock) : 0, missing: !m };
+  });
+}
+
+function runPreview() {
+  if (!runRecipe) return;
+  const lines = runLinesWithCost(readRunLines());
+  const cost = batchCost(lines);
+  const good = Number(document.getElementById('runGood').value) || 0;
+  const short = lines.filter(l => l.qty > l.inStock + 0.0005);
+  document.getElementById('runPreview').innerHTML =
+    `Materials used cost <b>${moneyText(cost)}</b>` + (good > 0 ? `, so each good item costs <b>${moneyText(cost / good)}</b>.` : '.') +
+    (short.length ? `<br><span class="money-out">Not enough in stock: ${escapeHtml(short.map(l => `${l.name} (need ${prodQty(l.qty)}, have ${prodQty(l.inStock)} ${l.unit})`).join(', '))}.</span>` : '');
+}
+
+async function saveRun() {
+  const r = runRecipe;
+  if (!r) return;
+  const product = prodProducts.find(p => p.sku === r.productSku);
+  if (!product) return alert(`The product "${r.productName}" is no longer in this branch's stock. Edit the recipe and choose the product again.`);
+  const batches = Number(document.getElementById('runBatches').value) || 0;
+  const good = cleanQty(Number(document.getElementById('runGood').value) || 0);
+  const rejected = cleanQty(Number(document.getElementById('runRejected').value) || 0);
+  const lines = runLinesWithCost(readRunLines()).filter(l => l.qty > 0);
+  if (!(batches > 0)) return alert("Enter how many batches were made (e.g. 1, 2 or 0.5).");
+  if (good < 0 || rejected < 0) return alert("The numbers can't be below 0.");
+  if (!isMeasured(product.unit) && (!Number.isInteger(good) || !Number.isInteger(rejected))) return alert(`"${product.name}" is counted in whole items: enter whole numbers.`);
+  if (!(good > 0) && !confirm("No good items were made. Record the batch as a total loss? The materials still come out of stock.")) return;
+  if (lines.some(l => l.missing)) return alert("A material in this recipe has been deleted. Edit the recipe first.");
+  const short = lines.filter(l => l.qty > l.inStock + 0.0005);
+  if (short.length && !confirm(`The app shows too little of: ${short.map(l => `${l.name} (need ${prodQty(l.qty)}, have ${prodQty(l.inStock)} ${l.unit})`).join(', ')}.\n\nIf you really had it, the stock count is wrong: the stock will go below 0 until you correct it. Save anyway?`)) return;
+
+  const cost = batchCost(lines);
+  const unitCost = good > 0 ? roundTo4(cost / good) : 0;
+  const batchNo = 'BATCH-' + toDateInput(new Date()).replace(/-/g, '') + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+  const btn = document.getElementById('saveRunBtn');
+  btn.disabled = true;
+  try {
+    const batch = db.batch();
+    lines.forEach(l => {
+      batch.update(db.collection('materials').doc(l.materialId), { stock: firebase.firestore.FieldValue.increment(-l.qty) });
+      logMaterial(batch, { id: l.materialId, name: l.name, unit: l.unit, branch: r.branch }, 'Used in production', -l.qty, l.unitCost, batchNo);
+    });
+    if (good > 0) {
+      const newCost = roundMoney(averageCost(product.stock, product.costPrice, good, unitCost));
+      batch.update(db.collection('products').doc(product.sku), { stock: firebase.firestore.FieldValue.increment(good), costPrice: newCost });
+      logStockChange(batch, 'Production ' + batchNo, product.sku, product.name, r.branch, good);
+    }
+    batch.set(db.collection('productionRuns').doc(), {
+      batchNo, recipeId: r.id, recipeName: r.name, productSku: product.sku, productName: product.name, unit: product.unit || 'Pcs',
+      batches, expectedQty: cleanQty((Number(r.outputQty) || 0) * batches), goodQty: good, rejectedQty: rejected,
+      materials: lines.map(l => ({ materialId: l.materialId, name: l.name, unit: l.unit, qty: l.qty, unitCost: roundTo4(l.unitCost), cost: roundMoney(l.qty * l.unitCost) })),
+      totalCost: cost, unitCost, notes: document.getElementById('runNotes').value.trim(), status: 'Done',
+      branch: r.branch, date: timeNow(), madeBy: loggedInUser, tenantId: currentTenantId()
+    });
+    const confirmed = await commitOrQueue(batch, `Production ${batchNo}`);
+    closeRunModal();
+    alert(`${batchNo} saved: ${prodQty(good)} × ${product.name} added to stock at ${moneyText(unitCost)} each.` +
+      (confirmed ? '' : "\n\nNo internet right now: it will upload by itself when the connection is back."));
+    if (prodTab !== 'runs') showProdTab('runs'); else loadProduction();
+  } catch (error) {
+    alert("The batch was not saved: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- Batches made ----------
+function setProdRange(a, b) {
+  setDateRange('prod', a, b);
+  loadProduction();
+}
+
+function renderRuns() {
+  const done = prodRuns.filter(r => r.status !== 'Voided');
+  const sum = f => done.reduce((s, r) => s + (Number(r[f]) || 0), 0);
+  const good = sum('goodQty'), rejected = sum('rejectedQty'), cost = sum('totalCost');
+  document.getElementById('run-count').textContent = done.length;
+  document.getElementById('run-good').textContent = prodQty(good);
+  document.getElementById('run-rejected').textContent = good + rejected > 0 ? `${prodQty(rejected)} (${(rejected / (good + rejected) * 100).toFixed(1)}%)` : '0';
+  document.getElementById('run-cost').textContent = moneyText(cost);
+  const isHQ = prodBranch() === 'HQ';
+  document.getElementById('runsBody').innerHTML = prodRuns.length ? prodRuns.map(r => `
+    <tr${r.status === 'Voided' ? ' class="hr-left"' : ''}>
+      <td class="inv-item" data-label="Batch"><strong>${escapeHtml(r.batchNo)}</strong><small>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(r.madeBy || '')}${isHQ ? ' · ' + escapeHtml(r.branch) : ''}</small></td>
+      <td data-label="Made">${escapeHtml(r.productName)}<small>${escapeHtml(r.recipeName)} × ${prodQty(r.batches)}</small></td>
+      <td class="inv-num" data-label="Good"><b>${prodQty(r.goodQty)}</b>${Math.abs(r.goodQty + r.rejectedQty - r.expectedQty) > 0.0005 ? `<small>expected ${prodQty(r.expectedQty)}</small>` : ''}</td>
+      <td class="inv-num" data-label="Rejected">${prodQty(r.rejectedQty)}</td>
+      <td class="inv-num" data-label="Cost">${moneyText(r.totalCost)}<small>${moneyText(r.unitCost)} each</small></td>
+      <td data-label="Status">${r.status === 'Voided' ? `<span class="q-badge q-cancelled">Voided</span><small>${escapeHtml(r.voidReason || '')}</small>` : '<span class="q-badge q-sold">Done</span>'}</td>
+      <td class="inv-actions no-print" data-label="Actions">
+        <button type="button" onclick="openRunDetails('${escapeHtml(r.id)}')">Details</button>
+        ${r.status === 'Voided' ? '' : `<button type="button" class="inv-delete" onclick="voidRun('${escapeHtml(r.id)}')">Void</button>`}
+      </td>
+    </tr>`).join('') : '<tr><td class="inv-empty" colspan="7">No batches in these dates. Press "+ Make a batch".</td></tr>';
+}
+
+function openRunDetails(id) {
+  viewingRun = prodRuns.find(r => r.id === id);
+  const r = viewingRun;
+  if (!r) return;
+  document.getElementById('runDetailTitle').textContent = `${r.batchNo}: ${r.productName}`;
+  document.getElementById('runDetailBody').innerHTML = `
+    <p>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(r.branch)} · made by ${escapeHtml(r.madeBy || '')}</p>
+    <p>Recipe <b>${escapeHtml(r.recipeName)}</b> × ${prodQty(r.batches)} batch(es). Expected ${prodQty(r.expectedQty)}, good <b>${prodQty(r.goodQty)}</b>, rejected ${prodQty(r.rejectedQty)}.</p>
+    <table class="audit-table"><thead><tr><th>Material</th><th class="inv-num">Used</th><th class="inv-num">Cost</th></tr></thead><tbody>
+      ${(r.materials || []).map(m => `<tr><td>${escapeHtml(m.name)}</td><td class="inv-num">${prodQty(m.qty)} ${escapeHtml(m.unit)}</td><td class="inv-num">${moneyText(m.cost)}</td></tr>`).join('')}
+      <tr><td><b>Total</b></td><td></td><td class="inv-num"><b>${moneyText(r.totalCost)}</b></td></tr></tbody></table>
+    <p>Cost of each good item: <b>${moneyText(r.unitCost)}</b></p>
+    ${r.notes ? `<p>Notes: ${escapeHtml(r.notes)}</p>` : ''}
+    ${r.status === 'Voided' ? `<p class="money-out">Voided by ${escapeHtml(r.voidedBy || '')}: ${escapeHtml(r.voidReason || '')}</p>` : ''}`;
+  document.getElementById('runDetailModal').style.display = 'flex';
+}
+
+// A batch entered by mistake: the materials go back and the finished items come out of stock again
+async function voidRun(id) {
+  const r = prodRuns.find(x => x.id === id);
+  if (!r || r.status === 'Voided') return;
+  if (!navigator.onLine) return alert("Voiding a batch needs an internet connection, so it can't be voided twice.");
+  const reason = prompt(`Void ${r.batchNo} (${prodQty(r.goodQty)} × ${r.productName})?\n\nThe materials go back into stock and the ${prodQty(r.goodQty)} items come out of stock again.\n\nReason:`, 'Entered by mistake');
+  if (reason === null) return;
+  try {
+    const runRef = db.collection('productionRuns').doc(id);
+    await db.runTransaction(async tx => {
+      const fresh = await tx.get(runRef);
+      if (!fresh.exists || fresh.data().status === 'Voided') throw new Error('This batch has already been voided.');
+      tx.update(runRef, { status: 'Voided', voidReason: reason.trim(), voidedBy: loggedInUser, voidedAt: firebase.firestore.FieldValue.serverTimestamp() });
+      (r.materials || []).forEach(m => {
+        tx.update(db.collection('materials').doc(m.materialId), { stock: firebase.firestore.FieldValue.increment(m.qty) });
+        tx.set(db.collection('materialLog').doc(), {
+          materialId: m.materialId, name: m.name, unit: m.unit, branch: r.branch, type: 'Batch voided', change: cleanQty(m.qty),
+          unitCost: m.unitCost || 0, ref: r.batchNo, date: firebase.firestore.Timestamp.now(), user: loggedInUser || 'Admin', tenantId: currentTenantId()
+        });
+      });
+      if (r.goodQty > 0) {
+        tx.update(db.collection('products').doc(r.productSku), { stock: firebase.firestore.FieldValue.increment(-r.goodQty) });
+        tx.set(db.collection('stockLog').doc(), {
+          date: firebase.firestore.Timestamp.now(), type: 'Production voided ' + r.batchNo, sku: r.productSku, itemName: r.productName,
+          change: -r.goodQty, branch: r.branch, tenantId: currentTenantId(), user: loggedInUser || 'Admin'
+        });
+      }
+    });
+    loadProduction();
+  } catch (error) {
+    alert("Not voided: " + error.message);
+  }
+}
+
+function printProduction() {
+  document.getElementById('prod-print-meta').textContent =
+    `${(currentTenant && currentTenant.businessName) || ''} · Production ${document.getElementById('prodStartDate').value} to ${document.getElementById('prodEndDate').value} · Branch: ${prodBranch()} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+  document.body.classList.add('printing-audit');
+  window.print();
+  document.body.classList.remove('printing-audit');
+}
+
+function downloadProductionCSV() {
+  if (!prodRuns.length) return alert("No batches in these dates.");
+  const cell = v => { const s = String(v === null || v === undefined ? '' : v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const lines = [['Batch', 'Date', 'Branch', 'Product', 'Recipe', 'Batches', 'Expected', 'Good', 'Rejected', 'Total cost', 'Cost each', 'Status', 'Made by', 'Materials used'].join(',')]
+    .concat(prodRuns.map(r => [r.batchNo, prodDate(r.date) ? toDateInput(prodDate(r.date)) : '', r.branch, r.productName, r.recipeName, r.batches,
+      r.expectedQty, r.goodQty, r.rejectedQty, roundMoney(r.totalCost).toFixed(2), roundTo4(r.unitCost), r.status, r.madeBy || '',
+      (r.materials || []).map(m => `${prodQty(m.qty)} ${m.unit} ${m.name}`).join('; ')].map(cell).join(',')));
+  const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `production-${toDateInput(new Date())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }

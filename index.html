@@ -495,6 +495,7 @@
       <div class="nav-item" id="nav-shifts" onclick="switchView('shifts')">🧾 Shift Reports</div>
       <div class="nav-item" id="nav-reports" onclick="switchView('reports')">📊 Reports</div>
       <div class="nav-item" id="nav-hr" onclick="switchView('hr')">👥 Human Resources</div>
+      <div class="nav-item" id="nav-production" onclick="switchView('production')" style="display: none;">🏭 Production</div>
       <div class="nav-item" id="nav-transfers" onclick="switchView('transfers')">Interbranch Transfers</div>
       <div class="nav-item" id="nav-laybys" onclick="switchView('laybys')">📦 Laybys</div>
       <div class="nav-item" id="nav-debtors" onclick="switchView('debtors')">🤝 Debtors</div>
@@ -1115,6 +1116,181 @@
           </div>
           <div class="sale-modal-actions">
             <button type="button" class="pos-back-btn" onclick="document.getElementById('slipHistoryModal').style.display = 'none'">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="view-production" style="display: none;">
+        <div class="header no-print">
+          <h1>🏭 Production</h1>
+          <div class="hist-ranges" id="prodTabs">
+            <button type="button" data-tab="runs" aria-pressed="true" onclick="showProdTab('runs')">Batches made</button>
+            <button type="button" data-tab="recipes" aria-pressed="false" onclick="showProdTab('recipes')">Recipes</button>
+            <button type="button" data-tab="materials" aria-pressed="false" onclick="showProdTab('materials')">Raw materials</button>
+          </div>
+        </div>
+        <p id="prodError" class="load-error no-print" role="alert" style="display: none;"></p>
+        <p id="prodHQNote" class="hr-warning no-print" style="display: none;">You're looking at every branch together (HQ). To add materials, recipes or batches, choose the branch where the production happens.</p>
+
+        <div id="prod-runs">
+          <div class="inv-filters no-print">
+            <div class="hist-ranges" id="prodRanges">
+              <button type="button" data-range="0,0" onclick="setProdRange(0, 0)">Today</button>
+              <button type="button" data-range="6,0" onclick="setProdRange(6, 0)">Last 7 days</button>
+              <button type="button" data-range="29,0" onclick="setProdRange(29, 0)">Last 30 days</button>
+            </div>
+            <label>From <input type="date" id="prodStartDate" onchange="loadProduction()"></label>
+            <label>To <input type="date" id="prodEndDate" onchange="loadProduction()"></label>
+            <button type="button" class="btn-primary" onclick="openRunModal()">+ Make a batch</button>
+            <button type="button" class="btn-primary" onclick="printProduction()" style="background-color: var(--sc-navy);">🖨️ Print</button>
+            <button type="button" class="btn-primary" onclick="downloadProductionCSV()" style="background-color: var(--sc-navy);">⬇ Excel CSV</button>
+          </div>
+          <p class="print-only" id="prod-print-meta" style="margin-bottom: 15px; text-align: center; color: gray;"></p>
+          <div class="inv-totals">
+            <div><span>Batches</span><strong id="run-count">0</strong></div>
+            <div><span>Good items made</span><strong id="run-good">0</strong></div>
+            <div><span>Rejected</span><strong id="run-rejected">0</strong></div>
+            <div><span>Cost of materials used</span><strong id="run-cost">0.00</strong></div>
+          </div>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th class="inv-item">Batch</th><th>Made</th><th class="inv-num">Good</th><th class="inv-num">Rejected</th><th class="inv-num">Cost</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="runsBody"><tr><td class="inv-empty" colspan="7">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="prod-recipes" style="display: none;">
+          <div class="inv-filters no-print">
+            <button type="button" class="btn-primary" onclick="openRecipeModal()">+ Add recipe</button>
+          </div>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th class="inv-item">Recipe</th><th>One batch makes</th><th>Uses</th><th class="inv-num">Cost a batch</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="recipesBody"><tr><td class="inv-empty" colspan="5">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="prod-materials" style="display: none;">
+          <div class="inv-totals">
+            <div><span>Materials</span><strong id="mat-count">0</strong></div>
+            <div><span>Value in stock</span><strong id="mat-value">0.00</strong></div>
+            <div><span>Running low</span><strong id="mat-low">0</strong></div>
+          </div>
+          <div class="inv-filters no-print">
+            <input type="text" id="matSearch" placeholder="Search materials..." oninput="renderMaterials()">
+            <button type="button" class="btn-primary" onclick="openMaterialModal()">+ Add material</button>
+          </div>
+          <div class="table-scroll-container">
+            <table class="audit-table inv-table">
+              <thead><tr><th class="inv-item">Material</th><th class="inv-num">In stock</th><th class="inv-num">Average cost</th><th class="inv-num">Value</th><th class="inv-actions no-print">Actions</th></tr></thead>
+              <tbody id="materialsBody"><tr><td class="inv-empty" colspan="5">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="materialModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="materialTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="materialTitle">Add raw material</h2>
+            <div class="form-group"><label for="matName">Name</label><input type="text" id="matName" maxlength="80" placeholder="e.g. Sulphonic acid, 750 ml bottle, Label"></div>
+            <div class="form-pair">
+              <div class="form-group"><label for="matUnit">Counted in</label><select id="matUnit"></select></div>
+              <div class="form-group"><label for="matLow">Warn when it falls to</label><input type="number" id="matLow" min="0" step="any" placeholder="0"></div>
+            </div>
+            <div class="form-pair" id="matOpeningRow">
+              <div class="form-group"><label for="matOpening">Stock you have now</label><input type="number" id="matOpening" min="0" step="any" placeholder="0"></div>
+              <div class="form-group"><label for="matOpeningCost">Cost per unit</label><input type="number" id="matOpeningCost" min="0" step="any" placeholder="0.00"></div>
+            </div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="closeMaterialModal()">Cancel</button>
+              <button type="button" class="btn-primary" id="saveMaterialBtn" onclick="saveMaterial()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="receiveMaterialModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="recvTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="recvTitle">Received</h2>
+            <p id="recvNow"></p>
+            <div class="form-pair">
+              <div class="form-group"><label for="recvQty">How much arrived (<span id="recvUnit"></span>)</label><input type="number" id="recvQty" min="0" step="any" oninput="receivePreview()"></div>
+              <div class="form-group"><label for="recvTotal">Total cost</label><input type="number" id="recvTotal" min="0" step="0.01" oninput="receivePreview()"></div>
+            </div>
+            <p id="recvPreview" class="restock-summary"></p>
+            <div class="form-group"><label for="recvPaidFrom">Paid from</label>
+              <select id="recvPaidFrom" onchange="receivePreview()">
+                <option value="Bank">Bank / EcoCash</option>
+                <option value="Till">Cash from this branch's till</option>
+                <option value="Creditors">Not paid yet: owe the supplier (Creditors)</option>
+                <option value="None">Don't record a payment</option>
+              </select></div>
+            <div class="form-group" id="recvSupplierRow" style="display: none;"><label for="recvSupplier">Supplier</label><input type="text" id="recvSupplier" maxlength="80"></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="document.getElementById('receiveMaterialModal').style.display = 'none'">Cancel</button>
+              <button type="button" class="btn-primary" id="saveReceiveBtn" onclick="saveReceiveMaterial()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="matHistoryModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="matHistoryTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="matHistoryTitle">Stock history</h2>
+            <div class="table-scroll-container" style="max-height: 50vh;">
+              <table class="audit-table"><thead><tr><th>When</th><th>What</th><th class="inv-num">Change</th><th>By</th></tr></thead><tbody id="matHistoryBody"></tbody></table>
+            </div>
+            <div class="sale-modal-actions"><button type="button" class="pos-back-btn" onclick="document.getElementById('matHistoryModal').style.display = 'none'">Close</button></div>
+          </div>
+        </div>
+
+        <div id="recipeModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="recipeTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="recipeTitle">Add recipe</h2>
+            <div class="form-group"><label for="recName">Recipe name</label><input type="text" id="recName" maxlength="80" placeholder="e.g. Dishwashing liquid, 100 L batch"></div>
+            <div class="form-pair">
+              <div class="form-group"><label for="recProduct">Finished product (sold at the till)</label><select id="recProduct" onchange="recipeProductChosen()"></select></div>
+              <div class="form-group"><label for="recOutputQty">One batch makes</label><input type="number" id="recOutputQty" min="0" step="any" placeholder="e.g. 133" oninput="recipePreview()"></div>
+            </div>
+            <label>Materials for one batch</label>
+            <div id="recLines"></div>
+            <button type="button" class="pos-back-btn" onclick="addRecipeLine()">+ Add a material</button>
+            <p id="recPreview" class="restock-summary" style="margin-top: 10px;"></p>
+            <div class="form-group"><label for="recNotes">Method / notes (optional)</label><textarea id="recNotes" rows="2" maxlength="500"></textarea></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="closeRecipeModal()">Cancel</button>
+              <button type="button" class="btn-primary" id="saveRecipeBtn" onclick="saveRecipe()">Save</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="runModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="runTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="runTitle">Make a batch</h2>
+            <div class="form-pair">
+              <div class="form-group"><label for="runRecipe">Recipe</label><select id="runRecipe" onchange="runRecipeChosen()"></select></div>
+              <div class="form-group"><label for="runBatches">How many batches</label><input type="number" id="runBatches" min="0" step="any" value="1" oninput="runBatchesChanged()"></div>
+            </div>
+            <label>Materials used (change them if you used more or less)</label>
+            <div id="runLines"></div>
+            <p>Expected: <b id="runExpected"></b></p>
+            <div class="form-pair">
+              <div class="form-group"><label for="runGood">Good items made</label><input type="number" id="runGood" min="0" step="any" oninput="runPreview()"></div>
+              <div class="form-group"><label for="runRejected">Rejected / spoilt</label><input type="number" id="runRejected" min="0" step="any" value="0"></div>
+            </div>
+            <p id="runPreview" class="restock-summary"></p>
+            <div class="form-group"><label for="runNotes">Notes (optional)</label><input type="text" id="runNotes" maxlength="200"></div>
+            <div class="sale-modal-actions">
+              <button type="button" class="pos-back-btn" onclick="closeRunModal()">Cancel</button>
+              <button type="button" class="btn-primary" id="saveRunBtn" onclick="saveRun()">Save batch</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="runDetailModal" class="sale-modal no-print" role="dialog" aria-modal="true" aria-labelledby="runDetailTitle" style="display: none;">
+          <div class="sale-modal-box form-modal-box">
+            <h2 id="runDetailTitle">Batch</h2>
+            <div id="runDetailBody"></div>
+            <div class="sale-modal-actions"><button type="button" class="pos-back-btn" onclick="document.getElementById('runDetailModal').style.display = 'none'">Close</button></div>
           </div>
         </div>
       </div>
@@ -2213,6 +2389,11 @@
               <div><label for="saEditPaidUntil">Paid until (trial end on a trial)</label><input type="date" id="saEditPaidUntil"></div>
               <div><label for="saEditExempt" style="display: flex; gap: 8px; align-items: center; text-transform: none; font-size: 0.9rem; margin-top: 38px;"><input type="checkbox" id="saEditExempt" style="width: auto;"> No charge (never locks)</label></div>
               <div class="sa-full" id="saEditReasonWrap"><label for="saEditReason">Reason for suspension (shown to the shop)</label><input type="text" id="saEditReason"></div>
+              <div class="sa-full"><label for="saEditProduction">Production module</label>
+                <select id="saEditProduction">
+                  <option value="">Off</option>
+                  <option value="manufacturing">On: manufacturing (detergents, soap, juice...)</option>
+                </select></div>
               <div class="sa-full"><label for="saEditNotes">Internal notes (not shown to the shop)</label><textarea id="saEditNotes" rows="3"></textarea></div>
             </div>
             <div class="sa-buttons">
@@ -2403,7 +2584,7 @@
         if (typeof cashierMayOpen === 'function' && !cashierMayOpen(viewName)) viewName = 'pos';
         document.getElementById('view-shifts').style.display = 'none';
         document.getElementById('nav-shifts').classList.remove('active');
-        ['quotes', 'reports', 'hr'].forEach(v => {
+        ['quotes', 'reports', 'hr', 'production'].forEach(v => {
           document.getElementById('view-' + v).style.display = 'none';
           document.getElementById('nav-' + v).classList.remove('active');
         });
@@ -2464,6 +2645,12 @@
           document.getElementById('view-hr').style.display = 'block';
           document.getElementById('nav-hr').classList.add('active');
           if(typeof openHR === 'function') openHR();
+        } else if (viewName === 'production') {
+          // Switched on per shop by Steady Core; managers and admins only
+          if (typeof canOpenProduction === 'function' && !canOpenProduction()) return switchView('pos');
+          document.getElementById('view-production').style.display = 'block';
+          document.getElementById('nav-production').classList.add('active');
+          if(typeof openProduction === 'function') openProduction();
         } else if (viewName === 'inventory') {
           document.getElementById('view-inventory').style.display = 'block';
           document.getElementById('nav-inventory').classList.add('active');

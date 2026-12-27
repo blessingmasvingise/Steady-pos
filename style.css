@@ -730,3 +730,9 @@ dialog.sa-dialog { margin: auto; }
 .upload-status { padding: 5px 10px; border: 1px solid #f59e0b; border-radius: 4px; background: #fef3c7; color: #92400e; font-weight: bold; cursor: pointer; }
 .upload-status.upload-stuck { border-color: #dc2626; background: #fee2e2; color: #b91c1c; }
 .upload-status-side { width: 100%; margin-bottom: 12px; text-align: left; }
+
+/* Production */
+.run-line .run-mat { flex: 2; min-width: 0; }
+.run-line .run-mat small, #view-production td small { display: block; color: var(--text-muted); font-weight: normal; }
+.run-line .run-unit { width: 36px; color: var(--text-muted); }
+#recLines .rl-mat { flex: 2; min-width: 0; }
