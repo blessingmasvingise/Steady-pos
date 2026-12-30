@@ -1612,6 +1612,7 @@ function applyUserRoles(user) {
   // A cashier sells, takes layby and credit payments, and opens and closes their shift. Stock,
   // sales history, the cash the till should hold and the shop's totals are for managers and admins.
   const cashier = user.role === "Cashier";
+  if (cashier || bulkEditor !== loggedInUser) clearBulkEdit();
   if (cashier) {
     branchSelect.innerHTML = `<option value="${escapeHtml(user.branch)}">${escapeHtml(user.branch)}</option>`;
     branchSelect.disabled = true;
@@ -1657,6 +1658,13 @@ function onBranchSelected() {
       !confirm(`The cart has items from ${cartBranch}. Switching to ${select.value} will empty it. Continue?`)) {
     select.value = cartBranch;
     return;
+  }
+  if (bulkDrafts.size) {
+    if (bulkSaving || !confirm(`The changes to ${bulkCount()} have not been saved. Switching branch will discard them. Continue?`)) {
+      select.value = inventoryBranch;
+      return;
+    }
+    clearBulkEdit();
   }
   branchChanged();
 }
@@ -2476,9 +2484,184 @@ async function loadStockHistory(sku) {
   }
 }
 
+// --- Edit Many: change several products in the list itself, then save them all at once ---
+// What was typed is kept here by product, so searching or filtering doesn't lose it.
+const BULK_ROWS = 150;        // rows shown at a time: thousands of boxes would make typing slow
+const BULK_NUMBERS = ['stock', 'cost', 'price'];
+let bulkMode = false;
+let bulkSaving = false;
+let bulkOnlyChanged = false;
+let bulkEditor = null;        // who is editing: someone else logging in doesn't get their changes
+const bulkDrafts = new Map(); // sku → { item: as it was when first changed, values: { field: text typed } }
+
+function startBulkEdit() {
+  if (!canManageStock()) return;
+  bulkMode = true;
+  bulkEditor = loggedInUser;
+  filterInventoryUI();
+  document.getElementById('invSearchInput').focus();
+}
+
+function finishBulkEdit() {
+  if (bulkSaving) return;
+  if (bulkDrafts.size && !confirm(`Discard the changes to ${bulkCount()}? They have not been saved.`)) return;
+  clearBulkEdit();
+  filterInventoryUI();
+}
+
+function clearBulkEdit() {
+  bulkMode = bulkOnlyChanged = false;
+  bulkDrafts.clear();
+  showBulkBar();
+}
+
+function bulkCount(count = bulkDrafts.size) {
+  return `${count} product${count === 1 ? '' : 's'}`;
+}
+
+function toggleBulkChanged() {
+  bulkOnlyChanged = !bulkOnlyChanged;
+  filterInventoryUI();
+}
+
+function showBulkBar(message) {
+  document.getElementById('bulkBar').style.display = bulkMode ? '' : 'none';
+  document.getElementById('bulkEditBtn').style.display = bulkMode || !canManageStock() ? 'none' : '';
+  document.getElementById('bulkCount').textContent = message ||
+    (bulkDrafts.size ? `${bulkCount()} changed, not saved yet` : 'Type in the boxes below. Search for more products at any time.');
+  document.getElementById('bulkSaveBtn').disabled = bulkSaving || !bulkDrafts.size;
+  document.getElementById('bulkSaveBtn').textContent = bulkSaving ? 'Saving...' : bulkDrafts.size ? `Save All (${bulkDrafts.size})` : 'Save All';
+  document.getElementById('bulkCloseBtn').disabled = bulkSaving;
+  const changedBtn = document.getElementById('bulkChangedBtn');
+  changedBtn.style.display = bulkDrafts.size || bulkOnlyChanged ? '' : 'none';
+  changedBtn.textContent = bulkOnlyChanged ? 'Show all' : 'Show changed only';
+  document.getElementById('inventoryTableBody').inert = bulkSaving; // no typing into rows being saved
+}
+
+function bulkBox(item, field, label) {
+  const draft = bulkDrafts.get(item.sku);
+  const changed = !!draft && field in draft.values;
+  const number = BULK_NUMBERS.includes(field);
+  return `<input type="${number ? 'number' : 'text'}" ${number ? 'step="any" inputmode="decimal"' : ''} class="bulk-box${changed ? ' changed' : ''}"
+    aria-label="${escapeHtml(`${label} of ${item.name}`)}" data-sku="${escapeHtml(item.sku)}" data-field="${field}" ${field === 'category' ? 'list="categoryList"' : ''}
+    value="${escapeHtml(changed ? draft.values[field] : item[field])}" oninput="bulkTyped(this)" onkeydown="bulkKey(event)">`;
+}
+
+function bulkTyped(input) {
+  const { sku, field } = input.dataset;
+  let draft = bulkDrafts.get(sku);
+  if (!draft) {
+    const item = globalInventoryData.find(i => i.sku === sku);
+    if (!item) return;
+    draft = { item, values: {} };
+  }
+  const text = input.value.trim();
+  const before = draft.item[field];
+  // A number box holding something that isn't a number reads as blank: that is a change, and is refused on saving
+  const same = BULK_NUMBERS.includes(field) ? text !== '' && Number(text) === before : text === before;
+  if (same) delete draft.values[field]; else draft.values[field] = text;
+  if (Object.keys(draft.values).length) bulkDrafts.set(sku, draft); else bulkDrafts.delete(sku);
+  input.classList.toggle('changed', !same);
+  showBulkBar();
+}
+
+// Enter goes to the same box of the next product (a barcode scanner presses it too)
+function bulkKey(event) {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  const boxes = [...document.querySelectorAll(`#inventoryTableBody .bulk-box[data-field="${event.target.dataset.field}"]`)];
+  const next = boxes[boxes.indexOf(event.target) + 1];
+  if (next) { next.focus(); next.select(); }
+}
+
+// What stops the changes from being saved, one line per problem
+function bulkProblems() {
+  const problems = [];
+  const barcodeNow = i => {
+    const draft = bulkDrafts.get(i.sku);
+    return draft && 'barcode' in draft.values ? draft.values.barcode : i.barcode;
+  };
+  bulkDrafts.forEach(({ item, values }) => {
+    const bad = text => problems.push(`${item.name}: ${text}`);
+    const amount = field => values[field] !== '' && isFinite(values[field]) && Number(values[field]) >= 0;
+    if (values.name === '') bad("the name can't be blank");
+    if ('cost' in values && !amount('cost')) bad('enter a cost price of 0 or more');
+    if ('price' in values && !amount('price')) bad('enter a selling price of 0 or more');
+    if ('stock' in values && (!amount('stock') || (!isMeasured(item.unit) && !Number.isInteger(Number(values.stock))))) {
+      bad(isMeasured(item.unit) ? 'enter stock of 0 or more' : 'enter the stock as a whole number, 0 or more');
+    }
+    if (values.barcode) {
+      const other = globalInventoryData.find(i => i.sku !== item.sku && i.branch === item.branch && barcodeNow(i) === values.barcode);
+      if (other) bad(`that barcode is already used by "${other.name}"`);
+    }
+  });
+  return problems;
+}
+
+async function saveBulkEdit() {
+  if (bulkSaving || !bulkDrafts.size || !canManageStock()) return;
+  if (!currentTenantId()) return alert("You must be signed in to save products, not just a PIN.");
+  const problems = bulkProblems();
+  if (problems.length) {
+    bulkOnlyChanged = true; // so the products to correct are on the screen
+    document.getElementById('invSearchInput').value = '';
+    filterInventoryUI();
+    return alert(`Nothing was saved yet. Correct these first:\n\n${problems.slice(0, 10).join('\n')}${problems.length > 10 ? `\n...and ${problems.length - 10} more` : ''}`);
+  }
+
+  bulkSaving = true;
+  showBulkBar();
+  // One save holds at most 500 records, and a product can need two (itself and its stock history)
+  const drafts = [...bulkDrafts.values()];
+  const groups = [];
+  for (let n = 0; n < drafts.length; n += 200) groups.push(drafts.slice(n, n + 200));
+  const results = await Promise.allSettled(groups.map(async group => {
+    const batch = db.batch();
+    group.forEach(({ item, values }) => {
+      // Only what was changed is written, so a change made on another till isn't undone
+      const update = {};
+      if ('name' in values) update.name = values.name;
+      if ('barcode' in values) update.barcode = values.barcode;
+      if ('category' in values) update.category = values.category || 'General';
+      if ('cost' in values) update.costPrice = Number(values.cost);
+      if ('price' in values) update.price = Number(values.price);
+      // The difference, not the new total, so sales made while typing still count
+      const change = 'stock' in values ? cleanQty(Number(values.stock) - item.stock) : 0;
+      if (change !== 0) {
+        update.stock = firebase.firestore.FieldValue.increment(change);
+        logStockChange(batch, "Correction", item.sku, values.name || item.name, item.branch, change);
+      }
+      if (Object.keys(update).length) batch.update(db.collection('products').doc(item.sku), update);
+    });
+    const uploaded = await commitOrQueue(batch, `Changes to ${bulkCount(group.length)}`);
+    group.forEach(({ item }) => bulkDrafts.delete(item.sku));
+    return { uploaded, count: group.length };
+  }));
+  bulkSaving = false;
+
+  const saved = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+  const failed = results.find(r => r.status === 'rejected');
+  const count = saved.reduce((sum, r) => sum + r.count, 0);
+  if (!bulkDrafts.size) bulkOnlyChanged = false;
+  await fetchInventory();
+  loadProducts();
+  if (count) {
+    showBulkBar(`✓ ${bulkCount(count)} saved${saved.every(r => r.uploaded) ? '' : ' on this device. It uploads by itself when the internet is back'}.` +
+      (bulkDrafts.size ? ` ${bulkCount()} not saved.` : ''));
+  }
+  if (failed) alert(`${bulkCount()} could not be saved: ${failed.reason.message}\n\nThe changes are still in the list, so you can try again.`);
+}
+
+window.addEventListener('beforeunload', event => {
+  if (bulkDrafts.size) event.preventDefault(); // the browser asks before closing with unsaved changes
+});
+
 // ==========================================
 // INVENTORY LIST LOGIC (FIREBASE)
 // ==========================================
+let inventoryBranch = null; // the branch the list on the screen is for
+let inventoryLoadId = 0;    // so a slow, older load can't overwrite a newer one
+
 async function fetchInventory() {
   const currentUser = firebase.auth().currentUser;
   if (!currentUser) return;
@@ -2486,13 +2669,17 @@ async function fetchInventory() {
   const activeBranch = document.getElementById('activeBranch').value;
   const tbody = document.getElementById('inventoryTableBody');
   if(!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="9" style="padding: 20px; text-align: center; color: var(--primary-color);">📡 Syncing inventory from cloud...</td></tr>';
+  const loadId = ++inventoryLoadId;
+  // Refreshing after a save keeps the list, so people don't lose their place in it
+  if (inventoryBranch !== activeBranch) tbody.innerHTML = '<tr><td colspan="9" style="padding: 20px; text-align: center; color: var(--primary-color);">📡 Syncing inventory from cloud...</td></tr>';
 
   try {
     let queryRef = db.collection('products').where('tenantId', '==', currentUser.uid);
     if (activeBranch !== "HQ") queryRef = queryRef.where("branch", "==", activeBranch);
 
     const snapshot = await queryRef.get();
+    if (loadId !== inventoryLoadId) return;
+    inventoryBranch = activeBranch;
     globalInventoryData = [];
     
     snapshot.forEach(doc => {
@@ -2526,6 +2713,8 @@ async function fetchInventory() {
     filterInventoryUI(); // keeps the search and filters as they were
     fillCategoryList();
   } catch (error) {
+    if (loadId !== inventoryLoadId) return;
+    inventoryBranch = null;
     tbody.innerHTML = `<tr><td colspan="9" style="padding: 20px; text-align: center; color: #ef4444;">Error loading data: ${error.message}</td></tr>`;
   }
 }
@@ -2540,6 +2729,7 @@ function toggleLowStock() {
 function resetInventoryFilters() {
   ['invSearchInput', 'invStartDate', 'invEndDate'].forEach(id => { document.getElementById(id).value = ''; });
   showLowStockOnly = false;
+  bulkOnlyChanged = false;
   filterInventoryUI();
 }
 
@@ -2552,6 +2742,7 @@ function getFilteredInventory() {
   const endD = endStr ? new Date(endStr).setHours(23,59,59,999) : null;
 
   return globalInventoryData.filter(item => {
+    if (bulkMode && bulkOnlyChanged && !bulkDrafts.has(item.sku)) return false;
     if (showLowStockOnly && item.stock > LOW_STOCK_LEVEL) return false;
     if (startD && item.timestamp < startD) return false;
     if (endD && item.timestamp > endD) return false;
@@ -2581,7 +2772,7 @@ function renderInventoryTable(data) {
   lowBtn.setAttribute('aria-pressed', showLowStockOnly);
 
   // Each column: heading, style, cell contents. The heading doubles as the label on phone cards.
-  const columns = [
+  let columns = [
     { head: 'Item', cls: 'inv-item', cell: i => `<strong>${escapeHtml(i.name)}</strong><small>${escapeHtml(i.category)}</small>` },
     { head: 'Barcode / SKU', cls: 'inv-code', cell: i => `${escapeHtml(i.barcode)}<small>${escapeHtml(i.sku)}</small>` }
   ];
@@ -2596,13 +2787,32 @@ function renderInventoryTable(data) {
     <button type="button" onclick="openProductModal('${i.sku}')">Edit</button>
     <button type="button" class="inv-delete" onclick="deleteProduct('${i.sku}')">Delete</button>` });
 
+  if (bulkMode) {
+    columns = [
+      { head: 'Item', cls: 'inv-item', cell: i => bulkBox(i, 'name', 'Name') },
+      { head: 'Category', cls: '', cell: i => bulkBox(i, 'category', 'Category') },
+      { head: 'Barcode', cls: '', cell: i => bulkBox(i, 'barcode', 'Barcode') }
+    ];
+    if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(i.branch) });
+    columns.push(
+      { head: 'Stock', cls: 'bulk-num', cell: i => bulkBox(i, 'stock', 'Stock') },
+      { head: 'Cost', cls: 'bulk-num', cell: i => bulkBox(i, 'cost', 'Cost price') },
+      { head: 'Price', cls: 'bulk-num', cell: i => bulkBox(i, 'price', 'Selling price') }
+    );
+  }
+  showBulkBar();
+  const rows = bulkMode ? data.slice(0, BULK_ROWS) : data;
+
   document.querySelector('#view-inventory thead').innerHTML =
     `<tr>${columns.map(c => `<th class="${c.cls}">${c.head}</th>`).join('')}</tr>`;
 
   const emptyText = globalInventoryData.length === 0 ? 'No products here yet.' : 'No products match your search or filters.';
-  tbody.innerHTML = data.map(item =>
+  tbody.innerHTML = rows.map(item =>
     `<tr>${columns.map(c => `<td class="${c.cls}" data-label="${c.head}">${c.cell(item)}</td>`).join('')}</tr>`
   ).join('') || `<tr><td class="inv-empty" colspan="${columns.length}">${emptyText}</td></tr>`;
+  if (rows.length < data.length) {
+    tbody.innerHTML += `<tr><td class="inv-empty" colspan="${columns.length}">Showing the first ${rows.length} of ${data.length} products. Search to find the others.</td></tr>`;
+  }
 
   const sum = value => data.reduce((total, item) => total + value(item), 0);
   document.getElementById('inv-total-items').textContent = isCashier ? '' : sum(i => i.stock).toLocaleString();
@@ -2611,6 +2821,7 @@ function renderInventoryTable(data) {
 }
 
 function printInventoryReport() {
+  if (bulkMode) return alert("Save your changes and press Done first, then print.");
   const shown = getFilteredInventory().length;
   document.getElementById('inventory-print-meta').textContent =
     `Branch: ${document.getElementById('activeBranch').value} · ${shown} ${shown === 1 ? 'product' : 'products'} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;

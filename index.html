@@ -1854,6 +1854,7 @@
           <div class="inv-header-actions">
             <button type="button" class="btn-primary inv-secondary" onclick="printInventoryReport()">Print Stock List</button>
             <button type="button" class="btn-primary inv-secondary" onclick="exportInventoryToExcel()">Export to Excel</button>
+            <button type="button" class="btn-primary inv-secondary" id="bulkEditBtn" onclick="startBulkEdit()">✏️ Edit Many</button>
             <button type="button" class="btn-primary" id="addProductBtn" onclick="openProductModal()">+ Add Product</button>
           </div>
         </div>
@@ -1875,6 +1876,14 @@
             </div>
           </details>
           <button type="button" onclick="resetInventoryFilters()">Clear filters</button>
+        </div>
+
+        <!-- Edit Many: stays in view while scrolling the list -->
+        <div id="bulkBar" class="bulk-bar no-print" style="display: none;">
+          <span id="bulkCount" role="status"></span>
+          <button type="button" class="pos-back-btn" id="bulkChangedBtn" onclick="toggleBulkChanged()">Show changed only</button>
+          <button type="button" class="pos-back-btn" id="bulkCloseBtn" onclick="finishBulkEdit()">Done</button>
+          <button type="button" class="btn-primary" id="bulkSaveBtn" onclick="saveBulkEdit()">Save All</button>
         </div>
 
         <div id="inventory-print-area">
