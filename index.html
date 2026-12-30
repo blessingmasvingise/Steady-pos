@@ -488,6 +488,7 @@
       <div class="nav-item active" id="nav-dashboard" onclick="switchView('dashboard')">Dashboard</div>
       <div class="nav-item" id="nav-pos" onclick="switchView('pos')">🛒 Point of Sale</div>
       <div class="nav-item" id="nav-quotes" onclick="switchView('quotes')">📝 Quotations</div>
+      <div class="nav-item" id="nav-invoices" onclick="switchView('invoices')">📄 Invoices</div>
       <div class="nav-item" id="nav-inventory" onclick="switchView('inventory')">Current Inventory</div>
       <div class="nav-item" id="nav-history" onclick="switchView('history')">Transaction History</div>
       <div class="nav-item" id="nav-insights" onclick="switchView('insights')">AI Insights</div>
@@ -739,6 +740,22 @@
         </div>
       </div>
 
+      <div id="invoiceModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="invoiceTitle" style="display: none;">
+        <div class="sale-modal-box form-modal-box">
+          <h2 id="invoiceTitle">Save as invoice</h2>
+          <p>Total: <b id="invoiceTotal"></b>. Nothing is taken out of stock until the invoice is paid.</p>
+          <div class="form-group"><label for="invoiceCustomer">Customer name</label><input type="text" id="invoiceCustomer" maxlength="80"></div>
+          <div class="form-group"><label for="invoicePhone">Customer phone (optional)</label><input type="tel" id="invoicePhone" maxlength="20"></div>
+          <div class="form-group"><label for="invoiceAddress">Customer address, TIN or VAT number (optional)</label><textarea id="invoiceAddress" rows="2" maxlength="200"></textarea></div>
+          <div class="form-group"><label for="invoiceDue">Pay by</label><input type="date" id="invoiceDue"></div>
+          <div class="form-group"><label for="invoiceNotes">Notes on the invoice (optional)</label><textarea id="invoiceNotes" rows="2" maxlength="500"></textarea></div>
+          <div class="sale-modal-actions">
+            <button type="button" class="pos-back-btn" onclick="closeInvoiceModal()">Cancel</button>
+            <button type="button" class="btn-primary" id="saveInvoiceBtn" onclick="saveInvoice()">Save &amp; Print</button>
+          </div>
+        </div>
+      </div>
+
       <div id="openShiftModal" class="sale-modal" role="dialog" aria-modal="true" aria-labelledby="openShiftTitle" style="display: none;">
         <div class="sale-modal-box form-modal-box">
           <h2 id="openShiftTitle">Open shift</h2>
@@ -801,7 +818,7 @@
             <button type="button" class="btn-primary" onclick="loadQuotes()" style="background-color: var(--sc-navy);">Refresh</button>
           </div>
         </div>
-        <p style="color: var(--text-muted); margin: -10px 0 15px;">To make a quotation, add the items to the cart at the till and press <b>Save as Quotation</b>. It doesn't take anything out of stock. When the customer comes back, press <b>Sell</b> to load it into the till at the quoted prices.</p>
+        <p style="color: var(--text-muted); margin: -10px 0 15px;">To make a quotation, add the items to the cart at the till and press <b>Save as Quotation</b>. It doesn't take anything out of stock. When the customer comes back, press <b>Sell</b> to load it into the till at the quoted prices, or <b>Invoice</b> to bill them and be paid later.</p>
         <p id="quotesError" class="load-error" role="alert" style="display: none;"></p>
         <div class="inv-totals">
           <div><span>Open quotations</span><strong id="quotes-open">0</strong></div>
@@ -820,6 +837,41 @@
           <table class="audit-table inv-table">
             <thead><tr><th class="inv-item">Quotation</th><th>Customer</th><th class="hist-items">Items</th><th class="inv-num">Total</th><th>Valid until</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
             <tbody id="quotesTableBody"><tr><td class="inv-empty" colspan="7">Loading quotations...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==========================================
+           INVOICES: bills not paid yet (no stock moves until paid). Saved from the till or a quotation.
+           ========================================== -->
+      <div id="view-invoices" style="display: none;">
+        <div class="header">
+          <h1>📄 Invoices</h1>
+          <div class="inv-header-actions">
+            <button type="button" class="btn-primary" onclick="switchView('pos')">+ New invoice</button>
+            <button type="button" class="btn-primary" onclick="loadInvoices()" style="background-color: var(--sc-navy);">Refresh</button>
+          </div>
+        </div>
+        <p style="color: var(--text-muted); margin: -10px 0 15px;">To bill a customer, add the items to the cart at the till and press <b>Save as Invoice</b>, or press <b>Invoice</b> on a quotation. When the customer pays, press <b>Take Payment</b>: that makes the sale and takes the items out of stock.</p>
+        <p id="invoicesError" class="load-error" role="alert" style="display: none;"></p>
+        <div class="inv-totals">
+          <div><span>Unpaid invoices</span><strong id="invoices-unpaid">0</strong></div>
+          <div><span>Total unpaid</span><strong id="invoices-unpaid-value">0.00</strong></div>
+          <div><span>Of that, overdue</span><strong id="invoices-overdue-value" class="money-out">0.00</strong></div>
+        </div>
+        <div class="inv-filters">
+          <input type="text" id="invoicesSearch" aria-label="Search invoices" placeholder="Search customer, phone, item or number..." oninput="renderInvoices()">
+          <div class="hist-ranges" id="invoiceFilters">
+            <button type="button" data-filter="unpaid" aria-pressed="true" onclick="setInvoiceFilter('unpaid')">Unpaid</button>
+            <button type="button" data-filter="overdue" aria-pressed="false" onclick="setInvoiceFilter('overdue')">Overdue</button>
+            <button type="button" data-filter="paid" aria-pressed="false" onclick="setInvoiceFilter('paid')">Paid</button>
+            <button type="button" data-filter="all" aria-pressed="false" onclick="setInvoiceFilter('all')">All</button>
+          </div>
+        </div>
+        <div class="table-scroll-container">
+          <table class="audit-table inv-table">
+            <thead><tr><th class="inv-item">Invoice</th><th>Customer</th><th class="hist-items">Items</th><th class="inv-num">Total</th><th>Pay by</th><th>Status</th><th class="inv-actions no-print">Actions</th></tr></thead>
+            <tbody id="invoicesTableBody"><tr><td class="inv-empty" colspan="7">Loading invoices...</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -1926,7 +1978,7 @@
           <div class="cart-sidebar">
             <button type="button" class="pos-back-btn" onclick="showPOSProducts()">← Back to products</button>
             <h3>Current Sale</h3>
-            <p id="cartQuoteNote" class="cart-quote-note" style="display: none;">📝 From quotation <b id="cartQuoteNo"></b> <button type="button" onclick="detachQuote()" aria-label="Sell without the quotation">✕</button></p>
+            <p id="cartQuoteNote" class="cart-quote-note" style="display: none;">📝 <span id="cartQuoteLabel">From quotation</span> <b id="cartQuoteNo"></b> <button type="button" onclick="detachQuote()" aria-label="Sell without it">✕</button></p>
 
             <div class="cart-items-container" id="cartItemsList">
               <p style="color: var(--text-muted); text-align: center; margin-top: 20px;">Cart is empty</p>
@@ -1998,6 +2050,7 @@
               Complete Sale
             </button>
             <button type="button" class="btn-quote" id="quoteBtn" onclick="openQuoteModal()">📝 Save as Quotation</button>
+            <button type="button" class="btn-quote" id="invoiceBtn" onclick="openInvoiceFromCart()">📄 Save as Invoice</button>
           </div>
         </div>
       </div>
@@ -2108,6 +2161,7 @@
             <button class="settings-tab" onclick="openSettingsTab('set-staff', this)">👥 Staff &amp; Roles</button>
             <button class="settings-tab" id="tab-set-credit" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
             <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
+            <button class="settings-tab" onclick="openSettingsTab('set-documents', this); fillShopDetailsForm();">📄 Invoice Details</button>
             <button class="settings-tab" id="tab-set-whatsapp" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
             <button class="settings-tab" onclick="openSettingsTab('set-tills', this); loadTillsPanel();">🖥️ Tills &amp; Devices</button>
             <button class="settings-tab" onclick="openBilling()">💎 Plan &amp; Billing</button>
@@ -2261,6 +2315,24 @@
                 </div>
               </div>
               <button class="btn-primary" id="saveRatesBtn" onclick="saveExchangeRates()" style="width: 100%; background: #3b82f6;">Update System Currency</button>
+            </div>
+
+            <div id="set-documents" class="settings-panel card futuristic-card" style="border-top: 5px solid var(--sc-navy) !important;">
+              <h3>Invoice Details</h3>
+              <p style="margin: 8px 0 15px; color: var(--text-muted);">These print on your quotations and invoices. Leave out anything you don't want shown.</p>
+              <div class="form-group">
+                <label for="shopLogoFile">Shop logo</label>
+                <img id="shopLogoPreview" alt="Your logo" style="display: none; max-width: 240px; max-height: 120px; margin: 8px 0;">
+                <input type="file" id="shopLogoFile" accept="image/png,image/jpeg,image/webp" onchange="pickShopLogo(event)">
+                <button type="button" class="pos-back-btn" id="removeLogoBtn" onclick="removeShopLogo()" style="display: none; margin-top: 8px;">Remove logo</button>
+              </div>
+              <div class="form-group"><label for="shopAddress">Address</label><textarea id="shopAddress" rows="2" maxlength="200"></textarea></div>
+              <div class="form-group"><label for="shopPhone">Phone</label><input type="tel" id="shopPhone" maxlength="60"></div>
+              <div class="form-group"><label for="shopEmail">Email</label><input type="email" id="shopEmail" maxlength="100"></div>
+              <div class="form-group"><label for="shopTin">TIN</label><input type="text" id="shopTin" maxlength="30"></div>
+              <div class="form-group"><label for="shopVat">VAT number</label><input type="text" id="shopVat" maxlength="30"></div>
+              <div class="form-group"><label for="shopPayment">How to pay: bank and EcoCash details (invoices only)</label><textarea id="shopPayment" rows="4" maxlength="500" placeholder="Bank, branch, account name and number&#10;EcoCash number and name"></textarea></div>
+              <button class="btn-primary" id="saveShopDetailsBtn" onclick="saveShopDetails()" style="width: 100%;">Save Invoice Details</button>
             </div>
 
             <div id="set-tills" class="settings-panel card futuristic-card" style="border-top: 5px solid var(--sc-cyan) !important;">
@@ -2605,26 +2677,8 @@
       }
     </script>
 
-    <!-- A4 quotation: filled in by printQuotation() and only visible when printing -->
-    <div id="print-quote">
-      <div class="quote-head">
-        <div><h1 id="quote-shop"></h1><p id="quote-branch"></p></div>
-        <div class="quote-title"><h2>QUOTATION</h2><p>No. <span id="quote-no"></span></p></div>
-      </div>
-      <table class="quote-meta">
-        <tr><td>For</td><td id="quote-customer"></td></tr>
-        <tr><td>Date</td><td id="quote-date"></td></tr>
-        <tr><td>Valid until</td><td id="quote-valid"></td></tr>
-        <tr><td>Prepared by</td><td id="quote-by"></td></tr>
-      </table>
-      <table class="quote-items">
-        <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit price</th><th class="num">Amount</th></tr></thead>
-        <tbody id="quote-items"></tbody>
-        <tfoot><tr><td colspan="3" class="num">TOTAL</td><td class="num" id="quote-total"></td></tr></tfoot>
-      </table>
-      <p id="quote-notes-row"><b>Notes:</b> <span id="quote-notes"></span></p>
-      <p class="quote-foot">This is a quotation, not a receipt or an invoice. Prices are held until the date above, as long as the items are in stock.<br>Powered by Steady Core POS</p>
-    </div>
+    <!-- A4 quotation or invoice: filled in by printDocument() and only visible when printing -->
+    <div id="print-quote"></div>
 
     <!-- A4 payslips: filled in by printPayslips() and only visible when printing -->
     <div id="print-payslip"></div>
@@ -2693,6 +2747,7 @@
           <button type="button" class="pos-back-btn" onclick="closeSaleComplete(false)">Cancel Printing</button>
           <button type="button" class="btn-primary" id="printReceiptBtn" onclick="closeSaleComplete(true)">Print Receipt</button>
         </div>
+        <button type="button" class="btn-quote" onclick="closeSaleComplete('invoice')">📄 Print A4 Invoice</button>
       </div>
     </div>
 
@@ -2704,7 +2759,7 @@
         if (typeof cashierMayOpen === 'function' && !cashierMayOpen(viewName)) viewName = 'pos';
         document.getElementById('view-shifts').style.display = 'none';
         document.getElementById('nav-shifts').classList.remove('active');
-        ['quotes', 'reports', 'hr', 'production'].forEach(v => {
+        ['quotes', 'invoices', 'reports', 'hr', 'production'].forEach(v => {
           document.getElementById('view-' + v).style.display = 'none';
           document.getElementById('nav-' + v).classList.remove('active');
         });
@@ -2754,6 +2809,10 @@
           document.getElementById('view-quotes').style.display = 'block';
           document.getElementById('nav-quotes').classList.add('active');
           if(typeof loadQuotes === 'function') loadQuotes();
+        } else if (viewName === 'invoices') {
+          document.getElementById('view-invoices').style.display = 'block';
+          document.getElementById('nav-invoices').classList.add('active');
+          if(typeof loadInvoices === 'function') loadInvoices();
         } else if (viewName === 'reports') {
           if (typeof canManageStock === 'function' && !canManageStock()) return switchView('pos');
           document.getElementById('view-reports').style.display = 'block';

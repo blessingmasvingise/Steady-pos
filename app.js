@@ -920,6 +920,7 @@ async function initializeSystemData(tenantId) {
     }
     updateCreditDropdown();
     listenForCurrency(tenantId);
+    listenForShopDetails(tenantId);
 
     const loginSelect = document.getElementById('loginUserSelect');
     if(loginSelect) {
@@ -1622,7 +1623,7 @@ function applyUserRoles(user) {
   ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'reports', 'hr', 'transfers', 'creditors', 'settings'].forEach(view => {
     document.getElementById('nav-' + view).style.display = cashier ? 'none' : 'block';
   });
-  ['pos', 'quotes', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
+  ['pos', 'quotes', 'invoices', 'laybys', 'debtors'].forEach(view => { document.getElementById('nav-' + view).style.display = 'block'; });
   if (user.role !== "Admin") document.getElementById('nav-settings').style.display = 'none';
   ['laybyTotals', 'creditTotals'].forEach(id => { document.getElementById(id).style.display = cashier ? 'none' : ''; });
   document.getElementById('posShiftReportsBtn').style.display = cashier ? 'none' : '';
@@ -1680,6 +1681,7 @@ function branchChanged() {
   else if (document.getElementById('view-creditors').style.display === 'block') loadCreditors();
   else if (document.getElementById('view-pnl') && document.getElementById('view-pnl').style.display === 'block') loadPnLData();
   else if (document.getElementById('view-quotes').style.display === 'block') loadQuotes();
+  else if (document.getElementById('view-invoices').style.display === 'block') loadInvoices();
   else if (document.getElementById('view-reports').style.display === 'block' && currentReport !== 'branches') loadReport();
   else if (document.getElementById('view-hr').style.display === 'block') loadHR();
   else if (document.getElementById('view-production').style.display === 'block') loadProduction();
@@ -1690,6 +1692,7 @@ function branchChanged() {
 // ==========================================
 function loadSettingsUI() {
   fillCurrencyForm();
+  fillShopDetailsForm();
   showCashierCreditLimit();
   const bList = document.getElementById('settingsBranchList');
   if (bList) {
@@ -1924,7 +1927,7 @@ function canManageStock() {
 }
 
 // The only screens a cashier can open; switchView sends them to the till from anywhere else
-const CASHIER_VIEWS = ['pos', 'quotes', 'laybys', 'debtors'];
+const CASHIER_VIEWS = ['pos', 'quotes', 'invoices', 'laybys', 'debtors'];
 function cashierMayOpen(view) {
   return currentUserRole !== "Cashier" || CASHIER_VIEWS.includes(view);
 }
@@ -3149,6 +3152,13 @@ async function submitCheckout() {
     return alert("Amount received is less than the total due!");
   }
 
+  if (activeInvoice) {
+    if (checkoutBtn) checkoutBtn.disabled = true; // asking the server takes a moment: no second press
+    const problem = await invoicePaymentProblem(activeBranch, selectedTender);
+    if (checkoutBtn) checkoutBtn.disabled = false;
+    if (problem) return alert(problem);
+  }
+
   if (!receivedVal) receivedVal = isCredit ? "0" : roundMoney(totalAmount * rate);
   
   if(checkoutBtn) {
@@ -3185,6 +3195,12 @@ async function submitCheckout() {
       receiptDetails.creditPackage = `${selectedRule.name} (${selectedRule.interestRate}% Interest)`;
       receiptDetails.cashPrice = quote.cashPrice;
       receiptDetails.creditCharges = roundMoney(quote.interest + quote.fee);
+    }
+
+    if (activeInvoice) {
+      receiptDetails.invoiceId = activeInvoice.id; // voidSale makes the invoice unpaid again
+      receiptDetails.invoiceNo = activeInvoice.invoiceNo;
+      receiptDetails.billTo = activeInvoice.billTo;
     }
 
     batch.set(historyRef, {
@@ -3269,9 +3285,11 @@ async function submitCheckout() {
     }
 
     markQuoteSold(batch, activeBranch, receiptId, saleTime);
+    markInvoicePaid(batch, receiptId, saleTime);
     const confirmedByServer = await commitOrQueue(batch, `Sale ${receiptId}`);
 
-    prepareReceipt({ ...receiptDetails, branch: activeBranch, receiptId: receiptId, total: totalAmount, cart: currentCart, date: new Date(), cashier: loggedInUser });
+    lastSale = { ...receiptDetails, branch: activeBranch, receiptId: receiptId, total: totalAmount, cart: currentCart, date: new Date(), cashier: loggedInUser };
+    prepareReceipt(lastSale);
     showSaleComplete(receiptId, confirmedByServer);
     finishCheckoutUI();
 
@@ -3287,6 +3305,7 @@ async function submitCheckout() {
 function finishCheckoutUI() {
   currentCart = [];
   activeQuote = null;
+  activeInvoice = null;
   if(document.getElementById('amountReceived')) document.getElementById('amountReceived').value = ''; 
   if(document.getElementById('customerName')) document.getElementById('customerName').value = '';
   if(document.getElementById('customerPhone')) document.getElementById('customerPhone').value = '';
@@ -3319,9 +3338,11 @@ function showSaleComplete(receiptId, confirmedByServer) {
   document.getElementById('printReceiptBtn').focus();
 }
 
-function closeSaleComplete(shouldPrint) {
+// print: true for the till receipt, 'invoice' for an A4 invoice, false for nothing
+function closeSaleComplete(print) {
   document.getElementById('saleCompleteModal').style.display = 'none';
-  if (shouldPrint) printPreparedReceipt();
+  if (print === 'invoice') printSaleInvoice(lastSale);
+  else if (print) printPreparedReceipt();
   loadProducts(); // Refresh stock levels ready for the next customer
 }
 
@@ -3351,6 +3372,7 @@ function prepareReceipt(sale) {
   const paidIn = localRate ? "ZiG " : sym;
 
   const lines = [];
+  if (sale.invoiceNo) lines.push(`Invoice: ${escapeHtml(sale.invoiceNo)}`);
   if (sale.customerName) lines.push(`Customer: ${escapeHtml(sale.customerName)} (${escapeHtml(sale.customerPhone)})`);
   if (sale.creditPackage) lines.push(`Package: ${escapeHtml(sale.creditPackage)}`);
   if (sale.creditCharges) lines.push(`Cash price ${sym}${Number(sale.cashPrice).toFixed(2)} + credit charges ${sym}${Number(sale.creditCharges).toFixed(2)}`);
@@ -3458,7 +3480,7 @@ async function fetchHistory() {
 function getFilteredHistory() {
   const searchTxt = document.getElementById('historySearch').value.trim().toLowerCase();
   return historySales.filter(sale =>
-    [sale.receiptId, sale.processedBy, sale.tender, sale.customerName, sale.customerPhone, ...sale.cart.map(i => i.name)]
+    [sale.receiptId, sale.invoiceNo, sale.processedBy, sale.tender, sale.customerName, sale.customerPhone, ...sale.cart.map(i => i.name)]
       .some(text => String(text || '').toLowerCase().includes(searchTxt)));
 }
 
@@ -3482,6 +3504,7 @@ function renderHistory() {
     { head: 'Total', cls: 'inv-num hist-total', cell: s => `<strong>${money(s.totalAmount)}</strong>` },
     { head: 'Actions', cls: 'inv-actions no-print', cell: s => `
       <button type="button" onclick="reprintReceipt('${escapeHtml(s.id)}')">Receipt</button>
+      <button type="button" onclick="printHistoryInvoice('${escapeHtml(s.id)}')">Invoice</button>
       ${canVoidSales() && !s.voided ? `<button type="button" class="inv-delete" onclick="openVoidModal('${escapeHtml(s.id)}')">Void</button>` : ''}` }
   );
 
@@ -3589,6 +3612,7 @@ async function voidSale(sale, reason) {
   const quantities = {};
   sale.cart.forEach(item => { quantities[item.sku] = (quantities[item.sku] || 0) + Number(item.quantity); });
   const saleRef = db.collection('history').doc(sale.id);
+  const invoiceRef = sale.invoiceId ? db.collection('invoices').doc(sale.invoiceId) : null;
   const productRefs = Object.keys(quantities).map(sku => db.collection('products').doc(sku));
 
   return db.runTransaction(async tx => {
@@ -3596,6 +3620,8 @@ async function voidSale(sale, reason) {
     const saleSnap = await tx.get(saleRef);
     const debtSnaps = await Promise.all(debts.docs.map(doc => tx.get(doc.ref)));
     const productSnaps = await Promise.all(productRefs.map(ref => tx.get(ref)));
+
+    const invoiceSnap = invoiceRef ? await tx.get(invoiceRef) : null;
 
     if (!saleSnap.exists) throw new Error("It hasn't finished uploading yet. Try again in a minute.");
     if (saleSnap.data().voided) throw new Error("It has already been voided.");
@@ -3630,6 +3656,11 @@ async function voidSale(sale, reason) {
     }));
 
     debtSnaps.forEach(snap => tx.update(snap.ref, { balance: 0, status: "Voided" }));
+    // The invoice this sale paid is owed again
+    if (invoiceSnap && invoiceSnap.exists && invoiceSnap.data().receiptId === sale.receiptId) {
+      tx.update(invoiceRef, { status: 'Unpaid', receiptId: null, paidAt: null, paidTo: null });
+      if (invoiceSnap.data().quoteId) tx.update(db.collection('quotes').doc(invoiceSnap.data().quoteId), { status: 'Invoiced', receiptId: null });
+    }
     tx.update(saleRef, {
       voided: true,
       voidedBy: loggedInUser,
@@ -6427,7 +6458,7 @@ function quoteDate(value) {
   return value.toDate ? value.toDate() : new Date(value);
 }
 
-// Open, Expired (still open but past its date), Sold or Cancelled
+// Open, Expired (still open but past its date), Invoiced, Sold or Cancelled
 function quoteState(q) {
   if (q.status !== 'Open') return q.status || 'Open';
   const until = quoteDate(q.validUntil);
@@ -6436,6 +6467,7 @@ function quoteState(q) {
 
 function openQuoteModal() {
   if (currentCart.length === 0) return alert("Add the items to the cart first, then save them as a quotation.");
+  if (activeInvoice) return alert(`The cart is for invoice ${activeInvoice.invoiceNo}.`);
   const branch = document.getElementById('activeBranch').value;
   if (branch === "HQ") return alert("Choose a branch first. Each quotation belongs to one branch.");
   if (branch !== cartBranch) return alert(`These items were picked at ${cartBranch}. Switch back to that branch, or empty the cart.`);
@@ -6466,8 +6498,7 @@ async function saveQuotation() {
   validUntil.setDate(validUntil.getDate() + days);
   validUntil.setHours(23, 59, 59, 0);
   const quoteNo = `QUO-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-  // No cost prices: a quotation is for the customer to see
-  const items = currentCart.map(i => ({ sku: i.sku, name: i.name, unit: i.unit || 'Pcs', price: Number(i.price), quantity: i.quantity }));
+  const items = documentItems(currentCart);
   const quote = {
     quoteNo, branch, items,
     total: cartCashPrice(),
@@ -6486,8 +6517,8 @@ async function saveQuotation() {
     batch.set(db.collection('quotes').doc(quoteNo), quote);
     await commitOrQueue(batch, `Quotation ${quoteNo}`);
     closeQuoteModal();
-    printQuotation(Object.assign({}, quote, { date: new Date(), validUntil }));
     finishCheckoutUI(); // the quotation is saved: the till is ready for the next customer
+    await printQuotation(Object.assign({}, quote, { date: new Date(), validUntil }));
   } catch (error) {
     alert("Could not save the quotation: " + error.message);
   } finally {
@@ -6496,30 +6527,19 @@ async function saveQuotation() {
 }
 
 function printQuotation(q) {
-  const sym = globalBaseSymbol || '$';
-  const set = (id, text) => { document.getElementById(id).textContent = text; };
-  const date = quoteDate(q.date);
-  const until = quoteDate(q.validUntil);
-  set('quote-shop', (currentTenant && currentTenant.businessName) || 'Steady Core POS');
-  set('quote-branch', q.branch);
-  set('quote-no', q.quoteNo);
-  set('quote-date', date ? date.toLocaleDateString() : '');
-  set('quote-valid', until ? until.toLocaleDateString() : '');
-  set('quote-customer', [q.customerName, q.customerPhone].filter(Boolean).join(' · '));
-  set('quote-by', q.createdBy || '');
-  set('quote-total', sym + Number(q.total).toFixed(2));
-  set('quote-notes', q.notes || '');
-  document.getElementById('quote-notes-row').style.display = q.notes ? '' : 'none';
-  document.getElementById('quote-items').innerHTML = (q.items || []).map(i => `
-    <tr>
-      <td>${escapeHtml(i.name)}</td>
-      <td class="num">${escapeHtml(qtyText(i.quantity, i.unit))}</td>
-      <td class="num">${sym}${Number(i.price).toFixed(2)}</td>
-      <td class="num">${sym}${lineTotal(i).toFixed(2)}</td>
-    </tr>`).join('');
-  document.body.classList.add('printing-quote');
-  window.print();
-  document.body.classList.remove('printing-quote');
+  return printDocument({
+    title: 'QUOTATION', number: q.quoteNo, branch: q.branch,
+    meta: [
+      ['For', [q.customerName, q.customerPhone].filter(Boolean).join(' · ')],
+      ['Date', documentDate(q.date)],
+      ['Valid until', documentDate(q.validUntil)],
+      ['Prepared by', q.createdBy]
+    ],
+    items: q.items,
+    totals: [['TOTAL', q.total]],
+    notes: q.notes,
+    foot: 'This is a quotation, not a receipt or an invoice. Prices are held until the date above, as long as the items are in stock.'
+  });
 }
 
 async function loadQuotes() {
@@ -6570,6 +6590,7 @@ function renderQuotes() {
   const stateBadge = {
     Open: '<span class="q-badge q-open">Open</span>',
     Expired: '<span class="q-badge q-expired">Expired</span>',
+    Invoiced: '<span class="q-badge q-open">Invoiced</span>',
     Sold: '<span class="q-badge q-sold">Sold</span>',
     Cancelled: '<span class="q-badge q-cancelled">Cancelled</span>'
   };
@@ -6582,6 +6603,7 @@ function renderQuotes() {
     const canCancel = state === 'Open' || state === 'Expired';
     const actions = [`<button type="button" onclick="reprintQuotation('${id}')">Print</button>`];
     if (canCancel) actions.push(`<button type="button" onclick="sellQuotation('${id}')">Sell</button>`);
+    if (state === 'Open') actions.push(`<button type="button" onclick="invoiceQuotation('${id}')">Invoice</button>`);
     if (canCancel && (canManageStock() || q.createdBy === loggedInUser)) actions.push(`<button type="button" class="inv-delete" onclick="cancelQuotation('${id}')">Cancel</button>`);
     return `<tr>
       <td class="inv-item" data-label="Quotation"><strong>${escapeHtml(q.quoteNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(q.createdBy || '')}${isHQ ? ' · ' + escapeHtml(q.branch) : ''}</small></td>
@@ -6589,7 +6611,7 @@ function renderQuotes() {
       <td class="hist-items" data-label="Items">${escapeHtml(cartSummary(q.items || []))}</td>
       <td class="inv-num" data-label="Total"><strong>${sym}${Number(q.total || 0).toFixed(2)}</strong></td>
       <td data-label="Valid until">${until ? escapeHtml(until.toLocaleDateString()) : ''}</td>
-      <td data-label="Status">${stateBadge[state] || escapeHtml(state)}${q.receiptId ? `<small>${escapeHtml(q.receiptId)}</small>` : ''}</td>
+      <td data-label="Status">${stateBadge[state] || escapeHtml(state)}${q.receiptId || q.invoiceNo ? `<small>${escapeHtml(q.receiptId || q.invoiceNo)}</small>` : ''}</td>
       <td class="inv-actions no-print" data-label="Actions">${actions.join(' ')}</td>
     </tr>`;
   }).join('') || `<tr><td class="inv-empty" colspan="7">${quoteList.length ? 'No quotations match.' : 'No quotations yet. Add items to the cart at the till and press "Save as Quotation".'}</td></tr>`;
@@ -6598,6 +6620,29 @@ function renderQuotes() {
 function reprintQuotation(id) {
   const q = quoteList.find(x => x.id === id);
   if (q) printQuotation(q);
+}
+
+// Finds a quotation's or invoice's items in the branch's stock and makes cart lines of them.
+// `problems` lists the items that can't be supplied in full.
+async function cartFromDocument(branch, items, useTodaysPrices) {
+  const snaps = await Promise.all(items.map(i => db.collection('products').doc(i.sku).get()));
+  const cart = [], problems = [];
+  items.forEach((item, n) => {
+    const snap = snaps[n];
+    const p = snap.exists ? snap.data() : null;
+    if (!p || p.branch !== branch) { problems.push(`${item.name}: no longer in stock list`); return; }
+    const stock = cleanQty(p.stock);
+    const quantity = Math.min(Number(item.quantity), stock);
+    if (quantity <= 0) { problems.push(`${item.name}: out of stock`); return; }
+    if (quantity < Number(item.quantity)) problems.push(`${item.name}: only ${qtyText(stock, p.unit || item.unit)} in stock`);
+    cart.push({
+      sku: item.sku, name: p.name || item.name, unit: p.unit || item.unit || 'Pcs',
+      cost: Number(p.costPrice) || 0,
+      price: useTodaysPrices ? Number(p.price) : Number(item.price),
+      stock, quantity
+    });
+  });
+  return { cart, problems };
 }
 
 // Puts a quotation's items in the cart. Valid quotations keep their quoted prices; expired ones
@@ -6611,28 +6656,13 @@ async function sellQuotation(id) {
   const expired = quoteState(q) === 'Expired';
 
   try {
-    const snaps = await Promise.all((q.items || []).map(i => db.collection('products').doc(i.sku).get()));
-    const cart = [], problems = [];
-    (q.items || []).forEach((item, n) => {
-      const snap = snaps[n];
-      const p = snap.exists ? snap.data() : null;
-      if (!p || p.branch !== q.branch) { problems.push(`${item.name}: no longer in stock list`); return; }
-      const stock = cleanQty(p.stock);
-      const quantity = Math.min(Number(item.quantity), stock);
-      if (quantity <= 0) { problems.push(`${item.name}: out of stock`); return; }
-      if (quantity < Number(item.quantity)) problems.push(`${item.name}: only ${qtyText(stock, p.unit || item.unit)} in stock`);
-      cart.push({
-        sku: item.sku, name: p.name || item.name, unit: p.unit || item.unit || 'Pcs',
-        cost: Number(p.costPrice) || 0,
-        price: expired ? Number(p.price) : Number(item.price),
-        stock, quantity
-      });
-    });
+    const { cart, problems } = await cartFromDocument(q.branch, q.items || [], expired);
     if (cart.length === 0) return alert("None of this quotation's items can be sold now:\n\n" + problems.join('\n'));
 
     switchView('pos');
     currentCart = cart;
     cartBranch = q.branch;
+    activeInvoice = null;
     activeQuote = { id: q.id, quoteNo: q.quoteNo, branch: q.branch };
     document.getElementById('customerName').value = q.customerName || '';
     document.getElementById('customerPhone').value = q.customerPhone || '';
@@ -6668,14 +6698,514 @@ function markQuoteSold(batch, branch, receiptId, saleTime) {
 function showCartQuoteNote() {
   const note = document.getElementById('cartQuoteNote');
   if (!note) return;
-  if (currentCart.length === 0) activeQuote = null;
-  note.style.display = activeQuote ? '' : 'none';
-  if (activeQuote) document.getElementById('cartQuoteNo').textContent = activeQuote.quoteNo;
+  if (currentCart.length === 0) activeQuote = activeInvoice = null;
+  note.style.display = activeQuote || activeInvoice ? '' : 'none';
+  document.getElementById('cartQuoteLabel').textContent = activeInvoice ? 'Payment for invoice' : 'From quotation';
+  document.getElementById('cartQuoteNo').textContent = activeInvoice ? activeInvoice.invoiceNo : activeQuote ? activeQuote.quoteNo : '';
 }
 
 function detachQuote() {
   activeQuote = null;
+  activeInvoice = null;
   showCartQuoteNote();
+}
+
+// ==========================================
+// INVOICES: a bill for goods the customer has not paid for yet.
+// An invoice moves no stock and records no money. "Take Payment" loads it into the cart at the
+// invoiced prices, and the sale marks it as paid. Voiding that sale makes it unpaid again.
+// Numbers run in order (INV-0001...), so making, paying and cancelling one needs internet.
+// ==========================================
+const INVOICE_DAYS = 14;      // how long the customer has to pay, unless changed when saving
+let invoiceList = [];
+let invoiceFilter = 'unpaid';
+let invoiceLoadId = 0;
+let activeInvoice = null;     // the invoice being paid in the cart: { id, invoiceNo, branch, items, total, quoteId, billTo }
+let invoiceDraft = null;      // what the invoice window is about to save: { branch, items, total, quoteId, fromCart }
+let lastSale = null;          // the sale just made, for "Print A4 Invoice"
+
+// Unpaid, Overdue (unpaid and past its date), Paid or Cancelled
+function invoiceState(inv) {
+  if (inv.status !== 'Unpaid') return inv.status || 'Unpaid';
+  const due = quoteDate(inv.dueDate);
+  return due && due.getTime() < Date.now() ? 'Overdue' : 'Unpaid';
+}
+
+function invoiceBillTo(inv) {
+  return [inv.customerName, inv.customerPhone, inv.customerAddress].filter(Boolean).join('\n');
+}
+
+// No cost prices: quotations and invoices are for the customer to see
+function documentItems(cart) {
+  return cart.map(i => ({ sku: i.sku, name: i.name, unit: i.unit || 'Pcs', price: Number(i.price), quantity: Number(i.quantity) }));
+}
+
+function openInvoiceFromCart() {
+  if (currentCart.length === 0) return alert("Add the items to the cart first, then save them as an invoice.");
+  if (activeInvoice) return alert(`The cart is already for invoice ${activeInvoice.invoiceNo}.`);
+  const branch = document.getElementById('activeBranch').value;
+  if (branch === "HQ") return alert("Choose a branch first. Each invoice belongs to one branch.");
+  if (branch !== cartBranch) return alert(`These items were picked at ${cartBranch}. Switch back to that branch, or empty the cart.`);
+  openInvoiceModal({
+    branch, items: documentItems(currentCart), total: cartCashPrice(), fromCart: true,
+    quoteId: activeQuote && activeQuote.branch === branch ? activeQuote.id : null,
+    customerName: document.getElementById('customerName').value.trim(),
+    customerPhone: document.getElementById('customerPhone').value.trim()
+  });
+}
+
+function invoiceQuotation(id) {
+  const q = quoteList.find(x => x.id === id);
+  if (!q) return;
+  if (quoteState(q) !== 'Open') return alert("Only an open quotation can be invoiced.");
+  openInvoiceModal({
+    branch: q.branch, items: documentItems(q.items || []), total: Number(q.total), fromCart: false, quoteId: q.id,
+    customerName: q.customerName || '', customerPhone: q.customerPhone || '', notes: q.notes || ''
+  });
+}
+
+function openInvoiceModal(draft) {
+  if (!navigator.onLine) return alert("Invoices need an internet connection, so that each one gets its own number.");
+  invoiceDraft = draft;
+  const due = new Date();
+  due.setDate(due.getDate() + INVOICE_DAYS);
+  document.getElementById('invoiceCustomer').value = draft.customerName;
+  document.getElementById('invoicePhone').value = draft.customerPhone;
+  document.getElementById('invoiceAddress').value = '';
+  document.getElementById('invoiceDue').value = toDateInput(due);
+  document.getElementById('invoiceNotes').value = draft.notes || '';
+  document.getElementById('invoiceTotal').textContent = moneyText(draft.total);
+  document.getElementById('invoiceModal').style.display = 'flex';
+  document.getElementById('invoiceCustomer').focus();
+}
+
+function closeInvoiceModal() {
+  document.getElementById('invoiceModal').style.display = 'none';
+  invoiceDraft = null;
+}
+
+async function saveInvoice() {
+  const draft = invoiceDraft;
+  if (!draft) return closeInvoiceModal();
+  const customerName = document.getElementById('invoiceCustomer').value.trim();
+  const dueValue = document.getElementById('invoiceDue').value;
+  if (!customerName) return alert("Enter the customer's name. It goes on the invoice.");
+  if (!dueValue) return alert("Choose the date the invoice must be paid by.");
+  const dueDate = new Date(dueValue + 'T23:59:59');
+  if (dueDate < new Date()) return alert("The pay-by date can't be in the past.");
+  if (!navigator.onLine) return alert("Invoices need an internet connection, so that each one gets its own number.");
+
+  const tenantId = currentTenantId();
+  const invoice = {
+    branch: draft.branch, items: draft.items, total: roundMoney(draft.total),
+    customerName,
+    customerPhone: document.getElementById('invoicePhone').value.trim(),
+    customerAddress: document.getElementById('invoiceAddress').value.trim().slice(0, 200),
+    notes: document.getElementById('invoiceNotes').value.trim().slice(0, 500),
+    dueDate: firebase.firestore.Timestamp.fromDate(dueDate),
+    quoteId: draft.quoteId || null,
+    status: 'Unpaid',
+    createdBy: loggedInUser,
+    date: firebase.firestore.FieldValue.serverTimestamp(),
+    tenantId
+  };
+
+  const btn = document.getElementById('saveInvoiceBtn');
+  btn.disabled = true;
+  try {
+    const counterRef = db.collection('settings').doc('invoiceCounter_' + tenantId);
+    const quoteRef = draft.quoteId ? db.collection('quotes').doc(draft.quoteId) : null;
+    // A transaction, so two tills can't take the same number or invoice the same quotation twice
+    const invoiceNo = await db.runTransaction(async tx => {
+      const counter = await tx.get(counterRef);
+      const quoteSnap = quoteRef ? await tx.get(quoteRef) : null;
+      if (quoteSnap && (!quoteSnap.exists || quoteSnap.data().status !== 'Open')) {
+        throw new Error("This quotation has already been invoiced, sold or cancelled.");
+      }
+      const next = (counter.exists ? Number(counter.data().last) || 0 : 0) + 1;
+      const number = 'INV-' + String(next).padStart(4, '0');
+      const invoiceId = `${tenantId}_${number}`;
+      tx.set(counterRef, { last: next, tenantId });
+      tx.set(db.collection('invoices').doc(invoiceId), Object.assign({ invoiceNo: number }, invoice));
+      if (quoteRef) tx.update(quoteRef, { status: 'Invoiced', invoiceNo: number });
+      return number;
+    });
+    closeInvoiceModal();
+    if (draft.fromCart) finishCheckoutUI(); // the till is ready for the next customer
+    if (document.getElementById('view-quotes').style.display === 'block') loadQuotes();
+    await printInvoice(Object.assign({}, invoice, { invoiceNo, date: new Date(), dueDate }));
+  } catch (error) {
+    alert("Could not save the invoice: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function printInvoice(inv) {
+  const state = invoiceState(inv);
+  const due = quoteDate(inv.dueDate);
+  const total = Number(inv.total);
+  const paid = state === 'Paid';
+  return printDocument({
+    title: 'INVOICE', number: inv.invoiceNo, branch: inv.branch,
+    stamp: state === 'Cancelled' ? 'CANCELLED - NOT VALID' : state.toUpperCase(),
+    meta: [
+      ['Bill to', invoiceBillTo(inv)],
+      ['Date', documentDate(inv.date)],
+      ['Pay by', due ? due.toLocaleDateString() : ''],
+      ['Paid on', paid ? documentDate(inv.paidAt) : ''],
+      ['Receipt', paid ? inv.receiptId : ''],
+      ['Prepared by', inv.createdBy]
+    ],
+    items: inv.items,
+    totals: [['TOTAL', total], ['Paid', paid ? total : 0], ['BALANCE DUE', paid || state === 'Cancelled' ? 0 : total]],
+    notes: inv.notes,
+    showPayment: state === 'Unpaid' || state === 'Overdue',
+    foot: state === 'Unpaid' || state === 'Overdue' ? `Please use ${inv.invoiceNo} as your payment reference.` : ''
+  });
+}
+
+// An A4 invoice for a sale that has already been made, in place of the till receipt
+function printSaleInvoice(sale) {
+  const suggested = sale.billTo || [sale.customerName, sale.customerPhone].filter(Boolean).join(', ');
+  const billTo = sale.billTo || prompt("Customer to show on the invoice (optional):", suggested);
+  if (billTo === null) return;
+  const isCredit = sale.paymentType === 'Layby' || sale.paymentType === 'Credit Sale';
+  const total = Number(sale.total);
+  const charges = Number(sale.creditCharges) || 0;
+  const totals = [];
+  if (charges) totals.push(['Cash price', Number(sale.cashPrice)], ['Credit charges', charges]);
+  totals.push(['TOTAL', total]);
+  let stamp = 'PAID';
+  if (isCredit) {
+    // Laybys and credit sales are paid off in Laybys and Debtors: this shows how it stood at the sale
+    stamp = sale.paymentType.toUpperCase();
+    if (sale.received !== undefined) {
+      totals.push(['Deposit paid', Number(sale.received)], ['BALANCE DUE AT SALE', roundMoney(total - Number(sale.received))]);
+    }
+  } else {
+    totals.push(['Paid', total], ['BALANCE DUE', 0]);
+  }
+  return printDocument({
+    title: 'INVOICE', number: sale.invoiceNo || sale.receiptId, branch: sale.branch,
+    stamp: sale.voided ? 'VOIDED - NOT VALID' : stamp,
+    meta: [
+      ['Bill to', billTo.trim()],
+      ['Date', documentDate(sale.date)],
+      ['Receipt', sale.invoiceNo ? sale.receiptId : ''],
+      ['Payment', sale.paymentType],
+      ['Served by', sale.cashier]
+    ],
+    items: sale.cart, totals,
+    showPayment: isCredit && !sale.voided
+  });
+}
+
+function printHistoryInvoice(saleId) {
+  const sale = historySales.find(s => s.id === saleId);
+  if (sale) printSaleInvoice({ ...sale, total: sale.totalAmount, cashier: sale.processedBy });
+}
+
+async function loadInvoices() {
+  const loadId = ++invoiceLoadId;
+  showLoadError('invoicesError', null);
+  const body = document.getElementById('invoicesTableBody');
+  body.innerHTML = '<tr><td class="inv-empty" colspan="7">Loading invoices...</td></tr>';
+  try {
+    const snap = await db.collection('invoices').where('tenantId', '==', currentTenantId()).get();
+    if (loadId !== invoiceLoadId) return;
+    const branch = document.getElementById('activeBranch').value;
+    invoiceList = snap.docs
+      .map(doc => Object.assign({ id: doc.id }, doc.data({ serverTimestamps: 'estimate' })))
+      .filter(inv => branch === 'HQ' || inv.branch === branch)
+      .sort((a, b) => ((quoteDate(b.date) || 0) - (quoteDate(a.date) || 0)));
+    renderInvoices();
+  } catch (error) {
+    if (loadId !== invoiceLoadId) return;
+    invoiceList = [];
+    body.innerHTML = '<tr><td class="inv-empty" colspan="7">Nothing to show.</td></tr>';
+    showLoadError('invoicesError', error);
+  }
+}
+
+function setInvoiceFilter(filter) {
+  invoiceFilter = filter;
+  document.querySelectorAll('#invoiceFilters button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === filter)));
+  renderInvoices();
+}
+
+function renderInvoices() {
+  const isHQ = document.getElementById('activeBranch').value === 'HQ';
+  const search = document.getElementById('invoicesSearch').value.trim().toLowerCase();
+  const sum = list => list.reduce((s, inv) => s + (Number(inv.total) || 0), 0);
+  const overdue = invoiceList.filter(inv => invoiceState(inv) === 'Overdue');
+  const unpaid = invoiceList.filter(inv => inv.status === 'Unpaid'); // overdue ones too
+  document.getElementById('invoices-unpaid').textContent = unpaid.length;
+  document.getElementById('invoices-unpaid-value').textContent = moneyText(sum(unpaid));
+  document.getElementById('invoices-overdue-value').textContent = moneyText(sum(overdue));
+
+  const rows = invoiceList
+    .filter(inv => {
+      if (invoiceFilter === 'unpaid') return inv.status === 'Unpaid';
+      if (invoiceFilter === 'overdue') return invoiceState(inv) === 'Overdue';
+      if (invoiceFilter === 'paid') return inv.status === 'Paid';
+      return true;
+    })
+    .filter(inv => !search || [inv.invoiceNo, inv.customerName, inv.customerPhone, inv.createdBy, inv.receiptId, (inv.items || []).map(i => i.name).join(' ')]
+      .some(text => String(text || '').toLowerCase().includes(search)));
+
+  const badges = { Unpaid: 'q-open', Overdue: 'q-expired', Paid: 'q-sold', Cancelled: 'q-cancelled' };
+  document.getElementById('invoicesTableBody').innerHTML = rows.map(inv => {
+    const state = invoiceState(inv);
+    const id = escapeHtml(inv.id);
+    const date = quoteDate(inv.date);
+    const due = quoteDate(inv.dueDate);
+    const owing = inv.status === 'Unpaid';
+    const actions = [`<button type="button" onclick="reprintInvoice('${id}')">Print</button>`];
+    if (owing) actions.push(`<button type="button" onclick="payInvoice('${id}')">Take Payment</button>`);
+    if (owing && (canManageStock() || inv.createdBy === loggedInUser)) actions.push(`<button type="button" class="inv-delete" onclick="cancelInvoice('${id}')">Cancel</button>`);
+    return `<tr>
+      <td class="inv-item" data-label="Invoice"><strong>${escapeHtml(inv.invoiceNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(inv.createdBy || '')}${isHQ ? ' · ' + escapeHtml(inv.branch) : ''}</small></td>
+      <td data-label="Customer">${escapeHtml(inv.customerName || '')}<small>${escapeHtml(inv.customerPhone || '')}</small></td>
+      <td class="hist-items" data-label="Items">${escapeHtml(cartSummary(inv.items || []))}</td>
+      <td class="inv-num" data-label="Total"><strong>${moneyText(inv.total || 0)}</strong></td>
+      <td data-label="Pay by">${due ? escapeHtml(due.toLocaleDateString()) : ''}</td>
+      <td data-label="Status"><span class="q-badge ${badges[state] || ''}">${escapeHtml(state)}</span>${inv.receiptId ? `<small>${escapeHtml(inv.receiptId)}</small>` : ''}</td>
+      <td class="inv-actions no-print" data-label="Actions">${actions.join(' ')}</td>
+    </tr>`;
+  }).join('') || `<tr><td class="inv-empty" colspan="7">${invoiceList.length ? 'No invoices match.' : 'No invoices yet. Add items to the cart at the till and press "Save as Invoice".'}</td></tr>`;
+}
+
+function reprintInvoice(id) {
+  const inv = invoiceList.find(x => x.id === id);
+  if (inv) printInvoice(inv);
+}
+
+// Throws unless the server says the invoice is still unpaid (another till may have been quicker)
+async function checkInvoiceUnpaid(id) {
+  if (!navigator.onLine) throw new Error("Paying an invoice needs an internet connection, so it can't be paid twice.");
+  const snap = await db.collection('invoices').doc(id).get({ source: 'server' });
+  if (!snap.exists) throw new Error("This invoice no longer exists.");
+  if (snap.data().status !== 'Unpaid') throw new Error(`This invoice is already ${String(snap.data().status).toLowerCase()}.`);
+  return Object.assign({ id: snap.id }, snap.data());
+}
+
+// Puts an invoice in the cart to be paid. All of it or nothing: a part of it can't be marked as paid.
+async function payInvoice(id) {
+  const listed = invoiceList.find(x => x.id === id);
+  if (!listed) return;
+  const branch = document.getElementById('activeBranch').value;
+  if (branch !== listed.branch) return alert(`This invoice is for ${listed.branch}. Choose that branch first.`);
+  if (currentCart.length > 0 && !confirm("Replace the items in the cart with this invoice?")) return;
+  try {
+    const inv = await checkInvoiceUnpaid(id);
+    const { cart, problems } = await cartFromDocument(inv.branch, inv.items || [], false);
+    if (problems.length) {
+      return alert(`Invoice ${inv.invoiceNo} can't be paid yet, because some items can't be supplied:\n\n${problems.join('\n')}\n\nAdd the stock first, or cancel this invoice and make a new one.`);
+    }
+    switchView('pos');
+    currentCart = cart;
+    cartBranch = inv.branch;
+    activeQuote = null;
+    activeInvoice = { id: inv.id, invoiceNo: inv.invoiceNo, branch: inv.branch, items: inv.items, total: Number(inv.total), quoteId: inv.quoteId || null, billTo: invoiceBillTo(inv) };
+    document.getElementById('customerName').value = inv.customerName || '';
+    document.getElementById('customerPhone').value = inv.customerPhone || '';
+    updateCartUI();
+    showPOSCart();
+  } catch (error) {
+    alert("Could not load the invoice: " + error.message);
+  }
+}
+
+// Called by submitCheckout before the sale is saved. Returns the reason it can't go ahead, or ''.
+async function invoicePaymentProblem(branch, tender) {
+  if (!activeInvoice) return '';
+  const no = activeInvoice.invoiceNo;
+  const detach = `press ✕ next to "Payment for invoice ${no}" to sell without it`;
+  if (activeInvoice.branch !== branch) return `Invoice ${no} is for ${activeInvoice.branch}.`;
+  if (tender === 'Layby' || tender === 'Credit Sale') return `An invoice is paid in full. Choose another payment type, or ${detach}.`;
+  const lines = items => items.map(i => `${i.sku}|${cleanQty(i.quantity)}|${roundMoney(Number(i.price))}`).sort().join('\n');
+  if (lines(currentCart) !== lines(activeInvoice.items)) {
+    return `The cart no longer matches invoice ${no}. Load it again from Invoices, or ${detach}.`;
+  }
+  try {
+    await checkInvoiceUnpaid(activeInvoice.id);
+    return '';
+  } catch (error) {
+    return error.message;
+  }
+}
+
+// Called by submitCheckout: the sale that pays an invoice marks it (and the quotation behind it)
+function markInvoicePaid(batch, receiptId, saleTime) {
+  if (!activeInvoice) return;
+  batch.update(db.collection('invoices').doc(activeInvoice.id), { status: 'Paid', receiptId, paidAt: saleTime, paidTo: loggedInUser });
+  if (activeInvoice.quoteId) {
+    batch.update(db.collection('quotes').doc(activeInvoice.quoteId), { status: 'Sold', receiptId, soldAt: saleTime, soldBy: loggedInUser });
+  }
+}
+
+async function cancelInvoice(id) {
+  const inv = invoiceList.find(x => x.id === id);
+  if (!inv || !confirm(`Cancel invoice ${inv.invoiceNo} for ${inv.customerName || 'this customer'}?`)) return;
+  if (!navigator.onLine) return alert("Cancelling an invoice needs an internet connection.");
+  try {
+    const ref = db.collection('invoices').doc(id);
+    await db.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      if (!snap.exists || snap.data().status !== 'Unpaid') throw new Error("It has already been paid or cancelled.");
+      tx.update(ref, { status: 'Cancelled', cancelledBy: loggedInUser, cancelledAt: firebase.firestore.FieldValue.serverTimestamp() });
+      // The quotation it came from can be used again
+      if (snap.data().quoteId) tx.update(db.collection('quotes').doc(snap.data().quoteId), { status: 'Open', invoiceNo: null });
+    });
+    if (activeInvoice && activeInvoice.id === id) detachQuote();
+    loadInvoices();
+  } catch (error) {
+    alert("Could not cancel the invoice: " + error.message);
+  }
+}
+
+// ---------- The A4 page shared by quotations and invoices ----------
+function documentDate(value) {
+  const date = quoteDate(value);
+  return date ? date.toLocaleDateString() : '';
+}
+
+// doc: { title, number, branch, stamp, meta: [[label, text]], items, totals: [[label, amount]], notes, showPayment, foot }
+async function printDocument(doc) {
+  const sym = globalBaseSymbol || '$';
+  const d = shopDetails;
+  const shop = (currentTenant && currentTenant.businessName) || 'Steady Core POS';
+  const contact = [
+    d.address,
+    [d.phone, d.email].filter(Boolean).join(' · '),
+    [d.tin && `TIN: ${d.tin}`, d.vat && `VAT No: ${d.vat}`].filter(Boolean).join(' · ')
+  ].filter(Boolean).join('\n');
+  const money = amount => sym + Number(amount).toFixed(2);
+  const logo = safeLogo(d.logo);
+  const page = document.getElementById('print-quote');
+  page.innerHTML = `
+    <div class="quote-head">
+      <div>${logo ? `<img class="doc-logo" alt="" src="${logo}">` : ''}<h1>${escapeHtml(shop)}</h1><p>${escapeHtml(doc.branch)}</p><p class="doc-lines">${escapeHtml(contact)}</p></div>
+      <div class="quote-title"><h2>${escapeHtml(doc.title)}</h2><p>No. ${escapeHtml(doc.number)}</p>${doc.stamp ? `<p class="doc-stamp">${escapeHtml(doc.stamp)}</p>` : ''}</div>
+    </div>
+    <table class="quote-meta">${doc.meta.filter(([, text]) => text).map(([label, text]) =>
+      `<tr><td>${escapeHtml(label)}</td><td class="doc-lines">${escapeHtml(text)}</td></tr>`).join('')}</table>
+    <table class="quote-items">
+      <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit price</th><th class="num">Amount</th></tr></thead>
+      <tbody>${(doc.items || []).map(i => `
+        <tr>
+          <td>${escapeHtml(i.name)}</td>
+          <td class="num">${escapeHtml(qtyText(i.quantity, i.unit))}</td>
+          <td class="num">${money(i.price)}</td>
+          <td class="num">${money(lineTotal(i))}</td>
+        </tr>`).join('')}</tbody>
+      <tbody class="doc-totals">${doc.totals.map(([label, amount]) =>
+        `<tr><td colspan="3" class="num">${escapeHtml(label)}</td><td class="num">${money(amount)}</td></tr>`).join('')}</tbody>
+    </table>
+    ${doc.notes ? `<p class="doc-lines"><b>Notes:</b> ${escapeHtml(doc.notes)}</p>` : ''}
+    ${doc.showPayment && d.payment ? `<div class="doc-pay"><b>How to pay</b><p class="doc-lines">${escapeHtml(d.payment)}</p></div>` : ''}
+    <p class="quote-foot">${doc.foot ? escapeHtml(doc.foot) + '<br>' : ''}Powered by Steady Core POS</p>`;
+  const img = page.querySelector('img');
+  if (img) { try { await img.decode(); } catch (e) { img.remove(); } } // or it prints before the logo is ready
+  const pageTitle = document.title;
+  document.title = `${doc.title} ${doc.number}`; // the file name when saved as PDF
+  document.body.classList.add('printing-quote');
+  window.print();
+  document.body.classList.remove('printing-quote');
+  document.title = pageTitle;
+}
+
+// ---------- Shop details on quotations and invoices (Admin Settings → Invoice Details) ----------
+let shopDetails = {};
+let stopShopDetailsListener = null;
+let newLogo = null; // the logo picked in the form: null = unchanged, '' = removed
+
+// Only an image this app made itself may go on the page
+function safeLogo(logo) {
+  return /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(logo || '') ? logo : '';
+}
+
+function listenForShopDetails(tenantId) {
+  if (stopShopDetailsListener) stopShopDetailsListener();
+  shopDetails = {};
+  stopShopDetailsListener = db.collection('settings').doc('shopDetails_' + tenantId).onSnapshot(doc => {
+    shopDetails = doc.exists ? doc.data() : {};
+  }, error => console.error("Could not load the shop details:", error));
+}
+
+const SHOP_DETAIL_FIELDS = { address: 'shopAddress', phone: 'shopPhone', email: 'shopEmail', tin: 'shopTin', vat: 'shopVat', payment: 'shopPayment' };
+
+function fillShopDetailsForm() {
+  Object.entries(SHOP_DETAIL_FIELDS).forEach(([key, id]) => { document.getElementById(id).value = shopDetails[key] || ''; });
+  newLogo = null;
+  document.getElementById('shopLogoFile').value = '';
+  showLogoPreview(shopDetails.logo);
+}
+
+function showLogoPreview(logo) {
+  const src = safeLogo(logo);
+  const img = document.getElementById('shopLogoPreview');
+  img.style.display = src ? 'block' : 'none';
+  if (src) img.src = src; else img.removeAttribute('src');
+  document.getElementById('removeLogoBtn').style.display = src ? '' : 'none';
+}
+
+// Shrinks the picture, because it is stored with the settings and loaded by every till
+async function pickShopLogo(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, 480 / img.naturalWidth, 240 / img.naturalHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    let logo = canvas.toDataURL('image/png');
+    if (logo.length > 150000) { // a photo: much smaller as JPEG, which has no see-through parts
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      logo = canvas.toDataURL('image/jpeg', 0.85);
+    }
+    newLogo = logo;
+    showLogoPreview(logo);
+  } catch (error) {
+    alert("That picture could not be opened. Use a PNG or JPG file.");
+    event.target.value = '';
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function removeShopLogo() {
+  newLogo = '';
+  document.getElementById('shopLogoFile').value = '';
+  showLogoPreview('');
+}
+
+async function saveShopDetails() {
+  if (currentUserRole !== "Admin") return alert("Only an Admin can change the invoice details.");
+  if (!navigator.onLine) return alert("Saving the invoice details needs an internet connection.");
+  const details = { tenantId: currentTenantId(), logo: newLogo === null ? (shopDetails.logo || '') : newLogo };
+  Object.entries(SHOP_DETAIL_FIELDS).forEach(([key, id]) => { details[key] = document.getElementById(id).value.trim(); });
+  const btn = document.getElementById('saveShopDetailsBtn');
+  btn.disabled = true;
+  try {
+    await db.collection('settings').doc('shopDetails_' + currentTenantId()).set(details);
+    shopDetails = details;
+    fillShopDetailsForm();
+    alert("Saved. These details now print on quotations and invoices.");
+  } catch (error) {
+    alert("Could not save the invoice details: " + error.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ==========================================

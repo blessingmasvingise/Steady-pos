@@ -637,6 +637,10 @@ dialog.sa-dialog { margin: auto; }
 .q-sold { background: #d1fae5; color: #065f46; }
 .q-cancelled { background: #e2e8f0; color: #475569; }
 #print-quote { display: none; }
+#set-documents label, #set-documents textarea, #set-documents input:not([type="file"]) { display: block; width: 100%; box-sizing: border-box; }
+#set-documents label { margin-bottom: 4px; font-weight: 600; }
+#quoteModal textarea, #quoteModal input, #invoiceModal textarea, #invoiceModal input { width: 100%; }
+#quoteModal textarea, #quoteModal input, #invoiceModal textarea, #invoiceModal input, #set-documents textarea, #set-documents input:not([type="file"]) { padding: 12px; border: 1px solid #ddd; border-radius: 6px; font: inherit; }
 
 /* ---------- Reports ---------- */
 .report-picker { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px; }
@@ -665,7 +669,7 @@ dialog.sa-dialog { margin: auto; }
   body.printing-quote * { visibility: hidden; }
   body.printing-quote > *:not(#print-quote) { display: none !important; }
   body.printing-quote #print-quote, body.printing-quote #print-quote * { visibility: visible; }
-  body.printing-quote #print-quote { display: block !important; color: #000; background: #fff; font-family: Arial, Helvetica, sans-serif; font-size: 12pt; padding: 10mm; }
+  body.printing-quote #print-quote { display: block !important; width: 100%; box-sizing: border-box; color: #000; background: #fff; font-family: Arial, Helvetica, sans-serif; font-size: 12pt; padding: 10mm; }
   #print-quote .quote-head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px; }
   #print-quote h1 { margin: 0; font-size: 20pt; }
   #print-quote h2 { margin: 0; font-size: 18pt; letter-spacing: 2px; }
@@ -677,7 +681,14 @@ dialog.sa-dialog { margin: auto; }
   #print-quote .quote-items th, #print-quote .quote-items td { border: 1px solid #000; padding: 6px 8px; text-align: left; }
   #print-quote .quote-items th { background: #eee; }
   #print-quote .quote-items .num { text-align: right; }
-  #print-quote .quote-items tfoot td { font-weight: bold; font-size: 13pt; }
+  #print-quote .doc-totals td { font-weight: bold; }
+  #print-quote .doc-totals tr:last-child td { font-size: 13pt; }
+  #print-quote .quote-items tr, #print-quote .doc-totals, #print-quote .doc-pay { break-inside: avoid; }
+  #print-quote .doc-logo { display: block; max-width: 60mm; max-height: 25mm; margin-bottom: 6px; }
+  #print-quote .doc-lines { white-space: pre-line; }
+  #print-quote .quote-meta td { vertical-align: top; }
+  #print-quote .doc-stamp { font-weight: bold; font-size: 13pt; }
+  #print-quote .doc-pay { border: 1px solid #000; padding: 8px 10px; margin-top: 14px; }
   #print-quote .quote-foot { margin-top: 30px; font-size: 9pt; color: #444; }
 }
 
