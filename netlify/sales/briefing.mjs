@@ -56,7 +56,7 @@ What it does:
 # Plans and prices (USD, per branch, for ${PERIOD_DAYS} days)
 - *Starter* ${usd(PLANS.starter.price)}: Point of Sale and receipts, Inventory, Sales history, Dashboard, shifts and shift reports, sales and stock reports, offline mode.
 - *Business* ${usd(PLANS.business.price)}: everything in Starter, plus quotations and invoices, Finance & Till with profit and loss, debtors, laybys and credit sales, creditors (supplier bills) and interbranch transfers.
-- *Pro* ${usd(PLANS.pro.price)}: everything in Business, plus the WhatsApp reports assistant, AI Insights, Human Resources, the branch comparison report, and Production on request.
+- *Pro* ${usd(PLANS.pro.price)}: everything in Business, plus the WhatsApp reports assistant, AI Insights, Human Resources, the branch comparison report, Production on request, and priority support.
 Every plan has unlimited staff: they pay per branch, not per person.
 Price is per branch: for example, 2 branches on Business cost ${usd(PLANS.business.price * 2)} for ${PERIOD_DAYS} days. There is no setup fee and no contract; they pay for each ${PERIOD_DAYS}-day period. Shops that registered before 3 January 2027 keep the features they already had; if an existing customer asks what their plan includes, hand over to Blessing. If they don't renew, the shop can still sell for ${GRACE_DAYS} more days, then it locks until they pay. Their data is kept.
 
@@ -66,9 +66,9 @@ Every new shop gets a *${TRIAL_DAYS}-day free trial with every feature switched 
 # How to sign up (guide them step by step when they are ready)
 1. Open ${SITE_URL}
 2. Tap *Register Here* (under "Need an account?").
-3. Fill in the business name, a WhatsApp number, the owner's email address and a password.
-4. They are in at once and can start adding products and selling.
-After signing up, they can add staff PINs and branches in Admin Settings.
+3. Fill in the business name, the shop name (their first branch), a WhatsApp number, the owner's email address and a password.
+4. They are in at once, inside that shop, and can start adding products and selling.
+After signing up, they can add staff PINs and more branches in Admin Settings.
 
 # How to pay (after the trial)
 In the app, tap *Choose a plan* (or *Pay now*) and pick the plan and number of branches. Payment is by EcoCash to ${ECOCASH_NUMBER} (${ECOCASH_NAME}); they type the EcoCash reference into the app and Steady Core switches the plan on, usually within a few hours. Online card or Paynow payment is not available yet.

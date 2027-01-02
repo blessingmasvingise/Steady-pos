@@ -154,6 +154,7 @@ firebase.auth().onAuthStateChanged(async (user) => {
 
 
 let pendingRegistration = null; // business details from the register form, while the account is created
+let pendingShopName = '';      // the first shop's name from the register form (createFirstShop)
 let accessCheck = null;         // { uid, promise }: the check runs once per sign-in
 let stopTenantListener = null;
 
@@ -390,7 +391,7 @@ async function signOutShopAccount(force) {
 const STEADY_PLANS = {
   starter:  { name: 'Starter',  price: 10, features: ['Point of Sale & receipts', 'Inventory, with Edit Many', 'Sales history & dashboard', 'Cashier shifts & shift reports', 'Sales & stock reports', 'Works offline', 'Unlimited staff'] },
   business: { name: 'Business', price: 18, features: ['Everything in Starter', 'Quotations & invoices, with your logo and bank details', 'Finance & Till, profit & loss', 'Debtors, laybys & credit sales', 'Creditors (supplier bills)', 'Interbranch transfers'] },
-  pro:      { name: 'Pro',      price: 25, features: ['Everything in Business', 'WhatsApp reports assistant', 'AI Insights', 'Human Resources: payslips, payroll & leave', 'Branch comparison report', 'Production (manufacturing or poultry), on request'] }
+  pro:      { name: 'Pro',      price: 25, features: ['Everything in Business', 'WhatsApp reports assistant', 'AI Insights', 'Human Resources: payslips, payroll & leave', 'Branch comparison report', 'Production (manufacturing or poultry), on request', 'Priority support'] }
 };
 const TRIAL_DAYS = 5;
 const GRACE_DAYS = 3;
@@ -904,6 +905,44 @@ setInterval(updateNetworkStatus, 5000);
 // ==========================================
 // AUTHENTICATION & MASTER VIEW LOGIC
 // ==========================================
+let branchesLoadedFor = null; // the shop account whose branches this page has loaded
+
+// "HQ" in the records is the view of every shop together. People see it as "Main".
+function branchLabel(name) {
+  return name === 'HQ' ? 'Main' : String(name == null ? '' : name);
+}
+
+function branchOption(name) {
+  return `<option value="${escapeHtml(name)}">${escapeHtml(name === 'HQ' ? 'Main (all shops)' : name)}</option>`;
+}
+
+// Where someone starts: their own branch or, with a single shop, that shop, so they can sell at once
+function startingBranch(branch) {
+  if (branch && branch !== 'HQ') return branch;
+  const shops = allBranches.filter(b => b !== 'HQ');
+  return shops.length === 1 ? shops[0] : 'HQ';
+}
+
+// Returns what is wrong with a name for a branch, or ''
+function branchNameProblem(name) {
+  if (name.length > 40) return "Use a shop name of 40 letters or fewer.";
+  if (['hq', 'main', 'main (all shops)'].includes(name.toLowerCase())) return `"${name}" is used for the view of all shops together. Choose another name.`;
+  return '';
+}
+
+// A business with no branch has nowhere to sell from, so it gets one: the shop named when
+// registering, or else named after the business. Always the same record, so it can't be made twice.
+async function createFirstShop(tenantId) {
+  const business = String((currentTenant && currentTenant.businessName) || '').trim();
+  let name = pendingShopName || (business.includes('@') ? '' : business.slice(0, 40).trim());
+  if (!name || branchNameProblem(name)) name = 'My Shop';
+  await db.collection('branches').doc('first_' + tenantId).set({
+    name, tenantId, addedAt: firebase.firestore.FieldValue.serverTimestamp()
+  });
+  pendingShopName = '';
+  return name;
+}
+
 async function initializeSystemData(tenantId) {
   try {
     // ⚡ Explicitly filter by tenantId so Firestore security passes the request
@@ -911,7 +950,21 @@ async function initializeSystemData(tenantId) {
     
     allBranches = ["HQ"]; 
     bSnap.forEach(doc => allBranches.push(doc.data().name));
+    const firstLoad = branchesLoadedFor !== tenantId;
+    branchesLoadedFor = tenantId;
+    // Only when the server itself says there is none, and not for Steady Core's own accounts
+    if (firstLoad && bSnap.empty && !bSnap.metadata.fromCache && currentTenant && !currentTenant.billingExempt) {
+      try {
+        allBranches.push(await createFirstShop(tenantId));
+      } catch (e) {
+        console.error("Could not create the first shop:", e); // it is tried again next time the app opens
+      }
+    }
     updateBranchDropdowns();
+    if (firstLoad) {
+      document.getElementById('activeBranch').value = startingBranch('HQ');
+      checkMasterView();
+    }
 
     // ⚡ Filter users by tenantId as well
     const uSnap = await db.collection('users').where('tenantId', '==', tenantId).get();
@@ -1052,13 +1105,13 @@ function updateBranchDropdowns() {
   if(activeB) {
     let currentVal = activeB.value;
     activeB.innerHTML = '';
-    allBranches.forEach(b => activeB.innerHTML += `<option value="${b}">${b}</option>`);
+    activeB.innerHTML = allBranches.map(branchOption).join('');
     if(allBranches.includes(currentVal)) activeB.value = currentVal;
   }
 
   if(userB) {
     userB.innerHTML = '';
-    allBranches.forEach(b => userB.innerHTML += `<option value="${b}">${b}</option>`);
+    userB.innerHTML = allBranches.map(branchOption).join('');
   }
 }
 
@@ -1640,7 +1693,7 @@ function applyUserRoles(user) {
   } else {
     updateBranchDropdowns();
     branchSelect.disabled = false;
-    branchSelect.value = user.branch || "HQ";
+    branchSelect.value = startingBranch(user.branch);
   }
   ['dashboard', 'inventory', 'history', 'insights', 'finance', 'shifts', 'reports', 'hr', 'transfers', 'creditors', 'settings'].forEach(view => {
     document.getElementById('nav-' + view).style.display = cashier ? 'none' : 'block';
@@ -1664,7 +1717,7 @@ function checkMasterView() {
   const posSearchInput = document.getElementById('posSearchInput');
 
   if(activeBranch.value === "HQ") {
-    if(posCheckoutBtn) { posCheckoutBtn.disabled = true; posCheckoutBtn.innerText = "HQ is Read-Only"; posCheckoutBtn.style.background = "gray"; }
+    if(posCheckoutBtn) { posCheckoutBtn.disabled = true; posCheckoutBtn.innerText = "Choose a shop to sell"; posCheckoutBtn.style.background = "gray"; }
     if(posSearchInput) { posSearchInput.disabled = true; posSearchInput.placeholder = "Select a branch to use POS"; }
   } else {
     if(posCheckoutBtn) { posCheckoutBtn.disabled = false; posCheckoutBtn.innerText = "Complete Sale"; posCheckoutBtn.style.background = "#0088ff"; }
@@ -1727,8 +1780,8 @@ function loadSettingsUI() {
   if (bList) {
       bList.innerHTML = '';
       allBranches.forEach(b => {
-        let deleteBtn = (b !== "HQ") ? `<button onclick="uiDeleteBranch('${b}')" style="background:none; border:none; cursor:pointer; float:right;">❌</button>` : `<span style="float:right; color:gray; font-size:0.8rem;">Master View</span>`;
-        bList.innerHTML += `<li style="padding: 10px; border-bottom: 1px solid #eee; font-weight: bold;">${b} ${deleteBtn}</li>`;
+        let deleteBtn = (b !== "HQ") ? `<button data-name="${escapeHtml(b)}" aria-label="Delete ${escapeHtml(b)}" onclick="uiDeleteBranch(this.dataset.name)" style="background:none; border:none; cursor:pointer; float:right;">❌</button>` : `<span style="float:right; color:gray; font-size:0.8rem;">All shops together</span>`;
+        bList.innerHTML += `<li style="padding: 10px; border-bottom: 1px solid #eee; font-weight: bold;">${escapeHtml(branchLabel(b))} ${deleteBtn}</li>`;
       });
   }
 
@@ -1739,8 +1792,8 @@ function loadSettingsUI() {
         let deleteBtn = (u.role !== "Admin") ? `<button onclick="uiDeleteUser('${u.id}')" style="background:none; border:none; cursor:pointer; float:right;">❌</button>` : ``;
         uList.innerHTML += `
           <li style="padding: 10px; border-bottom: 1px solid #eee;">
-            <strong>${u.name}</strong> <span style="color:var(--primary-color); font-size:0.85rem;">[${u.role}]</span>
-            <span style="color:gray; font-size:0.85rem; margin-left: 10px;">Branch: ${u.branch}</span>
+            <strong>${escapeHtml(u.name)}</strong> <span style="color:var(--primary-color); font-size:0.85rem;">[${escapeHtml(u.role)}]</span>
+            <span style="color:gray; font-size:0.85rem; margin-left: 10px;">Branch: ${escapeHtml(branchLabel(u.branch))}</span>
             ${deleteBtn}
           </li>`;
       });
@@ -1774,6 +1827,8 @@ async function uiAddBranch() {
   const bName = document.getElementById('newBranchName').value.trim();
   if(!bName) return alert("Enter a branch name");
   if(allBranches.includes(bName)) return alert("Branch already exists!");
+  const nameProblem = branchNameProblem(bName);
+  if (nameProblem) return alert(nameProblem);
 
   // A paid plan covers a number of branches; the trial has no limit
   const plan = activePlanId();
@@ -2797,7 +2852,7 @@ function renderInventoryTable(data) {
     { head: 'Item', cls: 'inv-item', cell: i => `<strong>${escapeHtml(i.name)}</strong><small>${escapeHtml(i.category)}</small>` },
     { head: 'Barcode / SKU', cls: 'inv-code', cell: i => `${escapeHtml(i.barcode)}<small>${escapeHtml(i.sku)}</small>` }
   ];
-  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(i.branch) });
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(branchLabel(i.branch)) });
   columns.push({ head: 'Stock', cls: 'inv-num', cell: i => `<span class="stock-badge${i.stock <= LOW_STOCK_LEVEL ? ' low' : ''}">${qtyText(i.stock, i.unit)}</span>` });
   if (!isCashier) columns.push({ head: 'Cost', cls: 'inv-num', cell: i => money(i.cost) });
   columns.push({ head: 'Price', cls: 'inv-num', cell: i => `<strong>${money(i.price)}</strong>` });
@@ -2814,7 +2869,7 @@ function renderInventoryTable(data) {
       { head: 'Category', cls: '', cell: i => bulkBox(i, 'category', 'Category') },
       { head: 'Barcode', cls: '', cell: i => bulkBox(i, 'barcode', 'Barcode') }
     ];
-    if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(i.branch) });
+    if (isHQ) columns.push({ head: 'Branch', cls: '', cell: i => escapeHtml(branchLabel(i.branch)) });
     columns.push(
       { head: 'Stock', cls: 'bulk-num', cell: i => bulkBox(i, 'stock', 'Stock') },
       { head: 'Cost', cls: 'bulk-num', cell: i => bulkBox(i, 'cost', 'Cost price') },
@@ -2845,7 +2900,7 @@ function printInventoryReport() {
   if (bulkMode) return alert("Save your changes and press Done first, then print.");
   const shown = getFilteredInventory().length;
   document.getElementById('inventory-print-meta').textContent =
-    `Branch: ${document.getElementById('activeBranch').value} · ${shown} ${shown === 1 ? 'product' : 'products'} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `Branch: ${branchLabel(document.getElementById('activeBranch').value)} · ${shown} ${shown === 1 ? 'product' : 'products'} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -2866,7 +2921,7 @@ async function loadProducts() {
   try {
     let queryRef = db.collection('products').where('tenantId', '==', currentUser.uid);
     if(activeBranch === "HQ") {
-        grid.innerHTML = '<p style="color: #ef4444; font-weight: bold;">Master View (HQ) selected. Select a physical branch to use POS.</p>';
+        grid.innerHTML = '<p style="color: #ef4444; font-weight: bold;">You are in Main, which shows all shops together. Choose a shop at the top of the menu to sell.</p>';
         globalPOSProducts = [];
         return;
     } else {
@@ -3300,7 +3355,7 @@ async function submitCheckout() {
 
   const activeBranchElement = document.getElementById('activeBranch');
   const activeBranch = activeBranchElement ? activeBranchElement.value : "HQ";
-  if (activeBranch === "HQ") return alert("Cannot process sales in Master View. Select a branch.");
+  if (activeBranch === "HQ") return alert("Main shows all shops together. Choose a shop at the top of the menu to sell.");
   if (activeBranch !== cartBranch) return alert(`These items were picked at ${cartBranch}. Switch back to that branch, or empty the cart.`);
 
   const checkoutBtn = document.getElementById('checkoutBtn');
@@ -3729,7 +3784,7 @@ function renderHistory() {
     { head: 'Sale', cls: 'inv-item', cell: s => `<strong>${s.date ? escapeHtml(s.date.toDate().toLocaleString()) : 'Unknown date'}</strong><small>${escapeHtml(s.receiptId)}</small>` },
     { head: 'Items', cls: 'hist-items', cell: s => s.cart.map(i => `${escapeHtml(qtyText(i.quantity, i.unit))}${isMeasured(i.unit) ? '' : 'x'} ${escapeHtml(i.name)}`).join('<br>') }
   ];
-  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: s => escapeHtml(s.branch) });
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: s => escapeHtml(branchLabel(s.branch)) });
   columns.push(
     { head: 'Payment', cls: '', cell: s => `${escapeHtml(s.tender)}${s.customerName ? `<small>${escapeHtml(s.customerName)} ${escapeHtml(s.customerPhone)}</small>` : ''}` },
     { head: 'Cashier', cls: '', cell: s => escapeHtml(s.processedBy) },
@@ -3762,7 +3817,7 @@ function renderHistory() {
 function printAuditReport() {
   const start = document.getElementById('historyStartDate').value || 'the beginning';
   const end = document.getElementById('historyEndDate').value || 'now';
-  let summary = `Branch: ${document.getElementById('activeBranch').value} · ${start} to ${end}`;
+  let summary = `Branch: ${branchLabel(document.getElementById('activeBranch').value)} · ${start} to ${end}`;
   if (currentUserRole !== "Cashier") {
     summary += ` · Sales: ${document.getElementById('hist-count').textContent} · Revenue: ${document.getElementById('hist-revenue').textContent}`;
   }
@@ -4028,7 +4083,7 @@ function accountRow(kind, d) {
   const state = accountState(d);
   const late = isAccountOverdue(d);
   const customer = `<strong>${escapeHtml(d.name)}</strong><small>${escapeHtml(d.phone)}</small>` +
-    `<small>${escapeHtml(d.receiptId)} · ${shortDate(d.dateAdded)}${d.branch ? ' · ' + escapeHtml(d.branch) : ''}</small>`;
+    `<small>${escapeHtml(d.receiptId)} · ${shortDate(d.dateAdded)}${d.branch ? ' · ' + escapeHtml(branchLabel(d.branch)) : ''}</small>`;
 
   let what;
   if (kind === 'layby') {
@@ -4345,7 +4400,7 @@ async function openAccountHistory(kind, id) {
 function printAccounts(kind) {
   const label = kind === 'layby' ? 'Laybys' : 'Debtors';
   document.getElementById(kind + '-print-meta').textContent =
-    `${label} · Branch: ${document.getElementById('activeBranch').value} · Still owed: ${document.getElementById(kind + '-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `${label} · Branch: ${branchLabel(document.getElementById('activeBranch').value)} · Still owed: ${document.getElementById(kind + '-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -4445,7 +4500,7 @@ function renderCreditors() {
       actions.push(`<button type="button" class="inv-delete" onclick="cancelBill('${id}')">Cancel</button>`);
     }
     return `<tr>
-      <td class="inv-item" data-label="Supplier"><strong>${escapeHtml(b.supplier)}</strong><small>${escapeHtml(b.phone || '')}</small><small>${escapeHtml(b.branch)}</small></td>
+      <td class="inv-item" data-label="Supplier"><strong>${escapeHtml(b.supplier)}</strong><small>${escapeHtml(b.phone || '')}</small><small>${escapeHtml(branchLabel(b.branch))}</small></td>
       <td data-label="Bill"><strong>${escapeHtml(b.reference || 'No reference')}</strong><small>${escapeHtml(b.description || '')}</small><small>${b.category === 'Stock' ? 'Stock' : 'Running cost'} · ${shortDate(b.billDate)}</small></td>
       <td class="inv-num" data-label="Amount">${moneyText(b.total)}</td>
       <td class="inv-num" data-label="Paid">${moneyText(b.paid)}</td>
@@ -4459,7 +4514,7 @@ function renderCreditors() {
 
 function fillBranchSelect(selectId, selected) {
   const select = document.getElementById(selectId);
-  select.innerHTML = allBranches.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name === 'HQ' ? 'HQ (head office)' : name)}</option>`).join('');
+  select.innerHTML = allBranches.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name === 'HQ' ? 'Main (head office)' : name)}</option>`).join('');
   select.value = selected && allBranches.includes(selected) ? selected : allBranches[0];
 }
 
@@ -4620,7 +4675,7 @@ async function submitBillPayment() {
 
 function printCreditors() {
   document.getElementById('creditor-print-meta').textContent =
-    `Branch: ${document.getElementById('activeBranch').value} · We owe: ${document.getElementById('creditor-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `Branch: ${branchLabel(document.getElementById('activeBranch').value)} · We owe: ${document.getElementById('creditor-owed').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -4838,7 +4893,7 @@ function renderFinance() {
     { head: 'Entry', cls: 'inv-item', cell: e => `<strong>${escapeHtml(ENTRY_LABELS[e.type] || e.type)}</strong><small>${e.date ? escapeHtml(e.date.toDate().toLocaleString()) : 'Unknown date'}</small>` },
     { head: 'Details', cls: 'hist-items', cell: e => escapeHtml(e.description) }
   ];
-  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(e.branch) });
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(branchLabel(e.branch)) });
   columns.push(
     { head: 'Paid by', cls: '', cell: e => isShiftRecord(e) ? '' : escapeHtml(tenderLabel(entryTender(e))) },
     { head: 'User', cls: '', cell: e => escapeHtml(e.user) },
@@ -4877,7 +4932,7 @@ function printFinance() {
   const start = document.getElementById('finStartDate').value || 'the beginning';
   const end = document.getElementById('finEndDate').value || 'now';
   document.getElementById('finance-print-meta').textContent =
-    `Branch: ${document.getElementById('activeBranch').value} · ${start} to ${end} · Money in: ${document.getElementById('fin-in').textContent} · Money out: ${document.getElementById('fin-out').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `Branch: ${branchLabel(document.getElementById('activeBranch').value)} · ${start} to ${end} · Money in: ${document.getElementById('fin-in').textContent} · Money out: ${document.getElementById('fin-out').textContent} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -5474,7 +5529,7 @@ function renderShiftReports() {
     { head: 'When', cls: 'inv-item', cell: e => `<strong>${escapeHtml(ENTRY_LABELS[e.type])}</strong><small>${e.date ? escapeHtml(e.date.toDate().toLocaleString()) : 'Unknown date'}</small>` },
     { head: 'Cashier', cls: '', cell: e => escapeHtml(e.user) }
   ];
-  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(e.branch) });
+  if (isHQ) columns.push({ head: 'Branch', cls: '', cell: e => escapeHtml(branchLabel(e.branch)) });
   columns.push(
     { head: 'Should have', cls: 'inv-num', cell: e => moneyText(usd(e).expected) + (e.shift.zig ? `<br><small>${moneyText(e.shift.zig.expected, 'ZiG ')}</small>` : '') },
     { head: 'Counted', cls: 'inv-num', cell: e => moneyText(usd(e).counted) + (e.shift.zig ? `<br><small>${moneyText(e.shift.zig.counted, 'ZiG ')}</small>` : '') },
@@ -5516,7 +5571,7 @@ async function loadTransferLogs() {
   if(destSelect) {
       destSelect.innerHTML = '<option value="">Select Destination Branch...</option>';
       allBranches.forEach(b => {
-        if (b !== activeBranch && b !== "HQ") destSelect.innerHTML += `<option value="${b}">${b}</option>`;
+        if (b !== activeBranch && b !== "HQ") destSelect.innerHTML += branchOption(b);
       });
   }
 
@@ -5617,7 +5672,7 @@ async function submitTransfer() {
   const toBranch = document.getElementById('transferToBranch').value;
   
   if (!toBranch) return alert("Please select a destination branch.");
-  if (fromBranch === "HQ") return alert("Transfers must originate from a specific physical branch.");
+  if (fromBranch === "HQ") return alert("Choose the shop the stock is coming from first. Main shows all shops together.");
 
   let sku = "";
   let itemName = "Cash";
@@ -6139,17 +6194,23 @@ async function registerBusiness() {
     const password = document.getElementById('regPassword').value.trim();
     const bName = document.getElementById('regBusinessName').value.trim();
     const phone = document.getElementById('regPhone').value.trim();
+    const shopName = document.getElementById('regShopName').value.trim();
 
-    if (!email || !password || !bName) return alert("All fields are required.");
+    if (!email || !password || !bName) return alert("Enter the business name, email and password.");
+    const nameProblem = shopName && branchNameProblem(shopName);
+    if (nameProblem) return alert(nameProblem);
 
     try {
         // The account check (checkShopAccess) records the business in `tenants` on the free
         // trial, using these details, and then the shop opens
         pendingRegistration = { businessName: bName, whatsapp: phone };
+        pendingShopName = shopName;
         const userCredential = await firebase.auth().createUserWithEmailAndPassword(email, password);
+        localStorage.removeItem('posPinLocked'); // the new owner goes straight in, even where another shop's till was locked
         await checkShopAccess(userCredential.user);
     } catch (error) {
         pendingRegistration = null;
+        pendingShopName = '';
         console.error("Registration Error:", error);
         alert("Registration Failed: " + error.message);
     }
@@ -6838,7 +6899,7 @@ function renderQuotes() {
     if (state === 'Open') actions.push(`<button type="button" onclick="invoiceQuotation('${id}')">Invoice</button>`);
     if (canCancel && (canManageStock() || q.createdBy === loggedInUser)) actions.push(`<button type="button" class="inv-delete" onclick="cancelQuotation('${id}')">Cancel</button>`);
     return `<tr>
-      <td class="inv-item" data-label="Quotation"><strong>${escapeHtml(q.quoteNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(q.createdBy || '')}${isHQ ? ' · ' + escapeHtml(q.branch) : ''}</small></td>
+      <td class="inv-item" data-label="Quotation"><strong>${escapeHtml(q.quoteNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(q.createdBy || '')}${isHQ ? ' · ' + escapeHtml(branchLabel(q.branch)) : ''}</small></td>
       <td data-label="Customer">${escapeHtml(q.customerName || '')}<small>${escapeHtml(q.customerPhone || '')}</small></td>
       <td class="hist-items" data-label="Items">${escapeHtml(cartSummary(q.items || []))}</td>
       <td class="inv-num" data-label="Total"><strong>${sym}${Number(q.total || 0).toFixed(2)}</strong></td>
@@ -7197,7 +7258,7 @@ function renderInvoices() {
     if (owing) actions.push(`<button type="button" onclick="payInvoice('${id}')">Take Payment</button>`);
     if (owing && (canManageStock() || inv.createdBy === loggedInUser)) actions.push(`<button type="button" class="inv-delete" onclick="cancelInvoice('${id}')">Cancel</button>`);
     return `<tr>
-      <td class="inv-item" data-label="Invoice"><strong>${escapeHtml(inv.invoiceNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(inv.createdBy || '')}${isHQ ? ' · ' + escapeHtml(inv.branch) : ''}</small></td>
+      <td class="inv-item" data-label="Invoice"><strong>${escapeHtml(inv.invoiceNo)}</strong><small>${date ? escapeHtml(date.toLocaleString()) : ''} · ${escapeHtml(inv.createdBy || '')}${isHQ ? ' · ' + escapeHtml(branchLabel(inv.branch)) : ''}</small></td>
       <td data-label="Customer">${escapeHtml(inv.customerName || '')}<small>${escapeHtml(inv.customerPhone || '')}</small></td>
       <td class="hist-items" data-label="Items">${escapeHtml(cartSummary(inv.items || []))}</td>
       <td class="inv-num" data-label="Total"><strong>${moneyText(inv.total || 0)}</strong></td>
@@ -7318,7 +7379,7 @@ async function printDocument(doc) {
   const page = document.getElementById('print-quote');
   page.innerHTML = `
     <div class="quote-head">
-      <div>${logo ? `<img class="doc-logo" alt="" src="${logo}">` : ''}<h1>${escapeHtml(shop)}</h1><p>${escapeHtml(doc.branch)}</p><p class="doc-lines">${escapeHtml(contact)}</p></div>
+      <div>${logo ? `<img class="doc-logo" alt="" src="${logo}">` : ''}<h1>${escapeHtml(shop)}</h1><p>${escapeHtml(branchLabel(doc.branch))}</p><p class="doc-lines">${escapeHtml(contact)}</p></div>
       <div class="quote-title"><h2>${escapeHtml(doc.title)}</h2><p>No. ${escapeHtml(doc.number)}</p>${doc.stamp ? `<p class="doc-stamp">${escapeHtml(doc.stamp)}</p>` : ''}</div>
     </div>
     <table class="quote-meta">${doc.meta.filter(([, text]) => text).map(([label, text]) =>
@@ -7715,7 +7776,7 @@ const REPORT_BUILDERS = {
       const flag = i.stock <= 0 ? ' money-out' : i.stock <= LOW_STOCK_LEVEL ? ' low' : '';
       const cells = [escapeHtml(i.name), escapeHtml(i.category)];
       const csv = [i.name, i.category];
-      if (branch === 'HQ') { cells.push(escapeHtml(i.branch)); csv.push(i.branch); }
+      if (branch === 'HQ') { cells.push(escapeHtml(branchLabel(i.branch))); csv.push(branchLabel(i.branch)); }
       cells.push(`<span class="stock-badge${flag}">${escapeHtml(qtyText(i.stock, i.unit))}</span>`, rMoney(i.cost), rMoney(i.price), rMoney(i.cost * i.stock), rMoney(i.price * i.stock));
       csv.push(i.stock, rNum(i.cost), rNum(i.price), rNum(i.cost * i.stock), rNum(i.price * i.stock));
       return { cells, csv };
@@ -7819,7 +7880,7 @@ const REPORT_BUILDERS = {
         const type = accountKind(d) === 'layby' ? 'Layby' : 'Credit sale';
         const cells = [escapeHtml(d.name), escapeHtml(d.phone), type];
         const csv = [d.name, d.phone, type];
-        if (isHQ) { cells.push(escapeHtml(d.branch)); csv.push(d.branch); }
+        if (isHQ) { cells.push(escapeHtml(branchLabel(d.branch))); csv.push(branchLabel(d.branch)); }
         cells.push(`<strong class="money-out">${rMoney(d.balance)}</strong>`, escapeHtml(shortDate(d.dueDate)), String(daysLate(d)));
         csv.push(rNum(d.balance), shortDate(d.dueDate), daysLate(d));
         return { cells, csv };
@@ -7886,7 +7947,7 @@ async function accountReport(branch, kind) {
     const what = kind === 'layby' ? (d.items || '') : (d.assetDescription || d.items || '');
     const cells = [escapeHtml(d.name), escapeHtml(d.phone)];
     const csv = [d.name, d.phone];
-    if (isHQ) { cells.push(escapeHtml(d.branch)); csv.push(d.branch); }
+    if (isHQ) { cells.push(escapeHtml(branchLabel(d.branch))); csv.push(branchLabel(d.branch)); }
     cells.push(escapeHtml(what), rMoney(d.total), rMoney(d.paid), `<strong class="money-out">${rMoney(d.balance)}</strong>`,
       `<span class="${lateNow ? 'money-out' : ''}">${escapeHtml(shortDate(d.dueDate))}</span>`, lateNow ? `<strong class="money-out">Overdue ${daysLate(d)} days</strong>` : 'On time');
     csv.push(what, rNum(d.total), rNum(d.paid), rNum(d.balance), shortDate(d.dueDate), lateNow ? `Overdue ${daysLate(d)} days` : 'On time');
@@ -8390,7 +8451,7 @@ function openPayModal(ids) {
     `Still owed afterwards: ZIMRA ${moneyText(t.paye + t.aidsLevy)} (PAYE + AIDS levy), NSSA ${moneyText(t.nssa + t.employerNssa)} (employee + employer).`;
   const branchSel = document.getElementById('paySlipsBranch');
   branchSel.innerHTML = `<option value="">Each employee's own branch</option>` +
-    allBranches.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n === 'HQ' ? 'HQ (head office)' : n)}</option>`).join('');
+    allBranches.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n === 'HQ' ? 'Main (head office)' : n)}</option>`).join('');
   document.getElementById('paySlipsTender').value = 'Bank / Other';
   document.getElementById('paySlipsBills').checked = true;
   document.getElementById('paySlipsModal').style.display = 'flex';
@@ -8534,7 +8595,7 @@ function printPayrollSummary() {
   if (!hrPayslips.length) return alert("There are no payslips for this month yet.");
   const period = document.getElementById('payrollMonth').value || periodNow();
   document.getElementById('payroll-print-meta').textContent =
-    `${(currentTenant && currentTenant.businessName) || ''} · Payroll ${periodLabel(period)} · Branch: ${document.getElementById('activeBranch').value} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `${(currentTenant && currentTenant.businessName) || ''} · Payroll ${periodLabel(period)} · Branch: ${branchLabel(document.getElementById('activeBranch').value)} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -8888,7 +8949,7 @@ async function cancelLeave(id) {
 function printLeave() {
   const year = document.getElementById('leaveYear').value;
   document.getElementById('leave-print-meta').textContent =
-    `${(currentTenant && currentTenant.businessName) || ''} · Leave ${year} · Branch: ${document.getElementById('activeBranch').value} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
+    `${(currentTenant && currentTenant.businessName) || ''} · Leave ${year} · Branch: ${branchLabel(document.getElementById('activeBranch').value)} · Printed ${new Date().toLocaleString()} by ${loggedInUser}`;
   document.body.classList.add('printing-audit');
   window.print();
   document.body.classList.remove('printing-audit');
@@ -9254,7 +9315,7 @@ async function loadProduction() {
 
 function needBranch(what) {
   if (prodBranch() !== 'HQ') return false;
-  alert(`Choose the branch where the ${what} happens first (top of the menu). HQ only shows everything together.`);
+  alert(`Choose the branch where the ${what} happens first (top of the menu). Main only shows everything together.`);
   return true;
 }
 
@@ -9461,7 +9522,7 @@ function renderRecipes() {
     const perUnit = Number(r.outputQty) > 0 ? cost / Number(r.outputQty) : 0;
     const product = r.productName || '';
     return `<tr>
-      <td class="inv-item" data-label="Recipe"><strong>${escapeHtml(r.name)}</strong>${isHQ ? `<small>${escapeHtml(r.branch)}</small>` : ''}</td>
+      <td class="inv-item" data-label="Recipe"><strong>${escapeHtml(r.name)}</strong>${isHQ ? `<small>${escapeHtml(branchLabel(r.branch))}</small>` : ''}</td>
       <td data-label="Makes">${prodQty(r.outputQty)} × ${escapeHtml(product)}</td>
       <td class="hist-items" data-label="Uses">${escapeHtml(lines.map(l => `${prodQty(l.qty)} ${l.unit} ${l.name}`).join(', '))}${lines.some(l => l.missing) ? ' <span class="money-out">(a material was deleted)</span>' : ''}</td>
       <td class="inv-num" data-label="Cost a batch">${moneyText(cost)}<small>${moneyText(perUnit)} each</small></td>
@@ -9741,7 +9802,7 @@ function renderRuns() {
   const isHQ = prodBranch() === 'HQ';
   document.getElementById('runsBody').innerHTML = prodRuns.length ? prodRuns.map(r => `
     <tr${r.status === 'Voided' ? ' class="hr-left"' : ''}>
-      <td class="inv-item" data-label="Batch"><strong>${escapeHtml(r.batchNo)}</strong><small>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(r.madeBy || '')}${isHQ ? ' · ' + escapeHtml(r.branch) : ''}</small></td>
+      <td class="inv-item" data-label="Batch"><strong>${escapeHtml(r.batchNo)}</strong><small>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(r.madeBy || '')}${isHQ ? ' · ' + escapeHtml(branchLabel(r.branch)) : ''}</small></td>
       <td data-label="Made">${escapeHtml(r.productName)}<small>${escapeHtml(r.recipeName)} × ${prodQty(r.batches)}</small></td>
       <td class="inv-num" data-label="Good"><b>${prodQty(r.goodQty)}</b>${Math.abs(r.goodQty + r.rejectedQty - r.expectedQty) > 0.0005 ? `<small>expected ${prodQty(r.expectedQty)}</small>` : ''}</td>
       <td class="inv-num" data-label="Rejected">${prodQty(r.rejectedQty)}</td>
@@ -9760,7 +9821,7 @@ function openRunDetails(id) {
   if (!r) return;
   document.getElementById('runDetailTitle').textContent = `${r.batchNo}: ${r.productName}`;
   document.getElementById('runDetailBody').innerHTML = `
-    <p>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(r.branch)} · made by ${escapeHtml(r.madeBy || '')}</p>
+    <p>${prodDate(r.date) ? escapeHtml(prodDate(r.date).toLocaleString()) : ''} · ${escapeHtml(branchLabel(r.branch))} · made by ${escapeHtml(r.madeBy || '')}</p>
     <p>Recipe <b>${escapeHtml(r.recipeName)}</b> × ${prodQty(r.batches)} batch(es). Expected ${prodQty(r.expectedQty)}, good <b>${prodQty(r.goodQty)}</b>, rejected ${prodQty(r.rejectedQty)}.</p>
     <table class="audit-table"><thead><tr><th>Material</th><th class="inv-num">Used</th><th class="inv-num">Cost</th></tr></thead><tbody>
       ${(r.materials || []).map(m => `<tr><td>${escapeHtml(m.name)}</td><td class="inv-num">${prodQty(m.qty)} ${escapeHtml(m.unit)}</td><td class="inv-num">${moneyText(m.cost)}</td></tr>`).join('')}
@@ -9944,7 +10005,7 @@ function renderFlocks() {
     const layer = f.type === 'layer';
     const closed = f.status === 'Closed';
     return `<tr${closed ? ' class="hr-left"' : ''}>
-      <td class="inv-item" data-label="Flock"><strong>${escapeHtml(f.name)}</strong><small>${escapeHtml(FLOCK_TYPES[f.type] || f.type)}${isHQ ? ' · ' + escapeHtml(f.branch) : ''} · placed ${escapeHtml(f.placedDate || '')}</small></td>
+      <td class="inv-item" data-label="Flock"><strong>${escapeHtml(f.name)}</strong><small>${escapeHtml(FLOCK_TYPES[f.type] || f.type)}${isHQ ? ' · ' + escapeHtml(branchLabel(f.branch)) : ''} · placed ${escapeHtml(f.placedDate || '')}</small></td>
       <td class="inv-num" data-label="Age">${age} days<small>week ${Math.floor(age / 7) + 1}</small></td>
       <td class="inv-num" data-label="Birds"><b>${(Number(f.alive) || 0).toLocaleString()}</b><small>of ${(Number(f.birdsPlaced) || 0).toLocaleString()} placed${f.birdsOut ? `, ${Number(f.birdsOut).toLocaleString()} out` : ''}</small></td>
       <td class="inv-num" data-label="Deaths"><span class="${flockMortality(f) > 5 ? 'money-out' : ''}">${(Number(f.deaths) || 0).toLocaleString()}</span><small>${flockMortality(f).toFixed(1)}%</small></td>
@@ -10281,7 +10342,7 @@ async function openFlockDetails(id) {
   const fcr = flockFCR(f);
   document.getElementById('flockDetailTitle').textContent = `${f.name} · ${FLOCK_TYPES[f.type] || f.type}`;
   document.getElementById('flockDetailSummary').innerHTML = `
-    <p>${escapeHtml(f.branch)} · placed ${escapeHtml(f.placedDate || '')} · ${flockAgeDays(f)} days · ${escapeHtml(f.status)}</p>
+    <p>${escapeHtml(branchLabel(f.branch))} · placed ${escapeHtml(f.placedDate || '')} · ${flockAgeDays(f)} days · ${escapeHtml(f.status)}</p>
     <div class="inv-totals">
       <div><span>Placed</span><strong>${(Number(f.birdsPlaced) || 0).toLocaleString()}</strong></div>
       <div><span>Alive</span><strong>${(Number(f.alive) || 0).toLocaleString()}</strong></div>

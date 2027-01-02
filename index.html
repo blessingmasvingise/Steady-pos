@@ -309,7 +309,11 @@
               <p style="color: #94a3b8; font-size: 0.85rem; letter-spacing: 1px; margin-bottom: 30px; text-transform: uppercase;">SAAS Self-Provisioning</p>
 
               <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">BUSINESS NAME</div>
-              <input type="text" id="regBusinessName" placeholder="e.g., Steady Core Branch 1" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+              <input type="text" id="regBusinessName" placeholder="e.g., Jombani Trading" maxlength="120" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+
+              <label for="regShopName" style="display: block; text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">SHOP NAME (YOUR FIRST BRANCH)</label>
+              <input type="text" id="regShopName" maxlength="40" placeholder="e.g., Jombani Shop" style="width: 100%; padding: 14px; margin-bottom: 6px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
+              <div style="text-align: left; margin-bottom: 20px; color: #94a3b8; font-size: 0.8rem;">Leave blank to use the business name. You can add more shops later.</div>
 
               <div style="text-align: left; margin-bottom: 8px; color: #cbd5e1; font-size: 0.75rem; font-weight: bold;">WHATSAPP NUMBER</div>
               <input type="tel" id="regPhone" placeholder="+263 77 123 4567" style="width: 100%; padding: 14px; margin-bottom: 20px; background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; color: white; outline: none; transition: border 0.3s;">
@@ -1183,7 +1187,7 @@
           </div>
         </div>
         <p id="prodError" class="load-error no-print" role="alert" style="display: none;"></p>
-        <p id="prodHQNote" class="hr-warning no-print" style="display: none;">You're looking at every branch together (HQ). To add materials, recipes or batches, choose the branch where the production happens.</p>
+        <p id="prodHQNote" class="hr-warning no-print" style="display: none;">You're looking at every branch together (Main). To add materials, recipes or batches, choose the branch where the production happens.</p>
 
         <div id="prod-runs">
           <div class="inv-filters no-print">
