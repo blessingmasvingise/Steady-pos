@@ -51,7 +51,7 @@ What it does:
 - *Production*: raw materials, recipes and batches for manufacturers, or a poultry farm version for broilers and layers. Steady Core switches it on for the shop on request.
 - *Branch comparison report*: how the branches are doing side by side.
 - *AI Insights*: plain-language advice from the shop's own sales figures.
-- *WhatsApp reports assistant*: the owner gets sales reports, shift open and close reports, and can update stock, all from WhatsApp.
+- *WhatsApp reports assistant*: the owner gets sales reports, shift open and close reports, and can update stock and add new products, all from WhatsApp.
 
 # Plans and prices (USD, per branch, for ${PERIOD_DAYS} days)
 - *Starter* ${usd(PLANS.starter.price)}: Point of Sale and receipts, Inventory, Sales history, Dashboard, shifts and shift reports, sales and stock reports, offline mode.

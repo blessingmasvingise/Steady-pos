@@ -10,6 +10,7 @@
 // passes in the database and the functions that send messages, so it can be tested on its own.
 // It is part of the Pro plan (and the free trial): see netlify/billing/plans.mjs.
 
+import { randomUUID } from 'node:crypto';
 import { hasProAccess } from '../billing/plans.mjs';
 
 export const LOW_STOCK_LEVEL = 10;        // same as the POS inventory screen
@@ -26,12 +27,13 @@ export const MENU_ROWS = [
   { id: 'debtors', title: 'Debtors', description: 'Who owes you money, overdue first' },
   { id: 'laybys', title: 'Laybys', description: 'Open laybys, overdue and ready to collect' },
   { id: 'stock', title: 'Update stock', description: 'Add stock received, or correct a count' },
+  { id: 'add_product', title: 'Add product', description: 'Add a new product to a shop' },
   { id: 'help', title: 'Help', description: 'How this assistant works' },
   { id: 'unlink', title: 'Disconnect this phone', description: "Stop getting this shop's reports on this phone" }
 ];
 
 // Typing the number of a menu row works too (the plain-text menu numbers them in this order)
-const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'stock', '7': 'help', '8': 'unlink' };
+const SHORTCUTS = { '1': 'sales_today', '2': 'sales_week', '3': 'low_stock', '4': 'debtors', '5': 'laybys', '6': 'stock', '7': 'add_product', '8': 'help', '9': 'unlink' };
 
 // Changing stock is a short conversation; an unfinished one is forgotten after this long
 const STOCK_STEP_MS = 15 * 60 * 1000;
@@ -44,6 +46,7 @@ function choiceFromText(text) {
   if (SHORTCUTS[t]) return SHORTCUTS[t];
   if (t === 'disconnect' || t === 'yes, disconnect') return 'unlink_yes';
   if (t === 'no, keep it') return 'menu';
+  if (t === 'add another') return 'add_product';
   const row = MENU_ROWS.find(r => r.title.toLowerCase() === t);
   return row ? row.id : '';
 }
@@ -75,7 +78,9 @@ export async function handleMessage(message, deps) {
       : '🔒 This shop is not active on Steady Core POS yet, so there are no reports to show.');
   }
 
-  const choice = message.choice || choiceFromText(text);
+  // While a product or stock question is open, a number is the answer to it, not a menu number
+  const typed = choiceFromText(text);
+  const choice = message.choice || (stockStep && /^\d+$/.test(text) ? '' : typed);
   if (choice !== 'unlink' && !hasProAccess(tenant, deps.now)) {
     return deps.send.text(from, `🔒 WhatsApp reports are part of the *Pro* plan. *${tenant.businessName || 'This shop'}* is not on Pro right now.\n\nThe shop owner can upgrade in Steady Core POS: *Admin Settings → Plan & Billing*.`);
   }
@@ -84,6 +89,7 @@ export async function handleMessage(message, deps) {
 
   // In the middle of changing stock, what they type belongs to that (unless they ask for the menu)
   if (choice.startsWith('stk') || choice === 'stock') return stockChoice(from, choice, stockStep, shop, deps);
+  if (choice === 'add_product' || choice.startsWith('new')) return newProductChoice(from, choice, stockStep, shop, deps);
   if (stockStep && !message.choice && !/^(menu|cancel|stop)$/i.test(text)) return stockText(from, text, stockStep, shop, deps);
   if (stockStep) await setStockStep(from, null, deps);
 
@@ -335,6 +341,7 @@ async function askQuantity(from, product, action, deps) {
 }
 
 async function stockText(from, text, step, shop, deps) {
+  if (String(step.step).startsWith('new-')) return newProductText(from, text, step, shop, deps);
   const t = text.toLowerCase().replace(/\s+/g, ' ').trim();
 
   if (step.step === 'search' || (step.step === 'pick' && !/^\d+$/.test(t))) return searchProducts(from, text, shop, deps);
@@ -397,7 +404,7 @@ async function searchProducts(from, text, shop, deps) {
     .sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.branch).localeCompare(String(b.branch)));
   if (!matches.length) {
     await setStockStep(from, { step: 'search' }, deps);
-    return deps.send.text(from, `No product matches "${text}". Try another name, part of it, or the barcode. Send *cancel* to stop.`);
+    return deps.send.text(from, `No product matches "${text}". Try another name, part of it, or the barcode. Send *cancel* to stop.\n\nIf it's new, send *Add product*.`);
   }
   if (matches.length === 1) return stockChoice(from, 'stk:' + matches[0].sku, null, shop, deps);
   const shown = matches.slice(0, MAX_MATCHES);
@@ -442,6 +449,196 @@ async function saveStockChange(from, step, shop, deps) {
     return deps.send.text(from, "That product isn't in this shop any more, so nothing was changed.");
   }
   return deps.send.text(from, `✅ Saved. *${result.p.name}* (${result.p.branch || '—'}) now has *${qtyLabel(result.after, result.p.unit)}*.\n\nSend *menu* for more, or pick *Update stock* again.`);
+}
+
+// ---------- Adding a new product ----------
+// Shop (if there are several) → name → cost → price → stock → barcode → confirm. The quick way is
+// one message at the name step: "Bread, 0.90, 1.20, 50". Saved like the POS's Add Product, with its
+// stock history and its cost in Finance. It shares `stockStep` with stock changes (steps "new-...").
+const UNIT_WORDS = {
+  Pcs: ['pcs', 'pc', 'piece', 'pieces', 'each', 'unit', 'units'], Box: ['box', 'boxes'], Pack: ['pack', 'packs', 'packet', 'packets'],
+  Bottle: ['bottle', 'bottles'], Dozen: ['dozen', 'dozens'], Kg: ['kg', 'kgs', 'kilo', 'kilos'],
+  Litre: ['litre', 'litres', 'liter', 'liters', 'l'], Metre: ['metre', 'metres', 'meter', 'meters', 'm']
+};
+
+// "1.20", "$1.20" or "1,200.50" → a number, anything else → null ("1,20" is refused, not read as 120)
+function readMoney(text, symbol) {
+  let t = String(text).trim();
+  for (const s of [symbol, '$']) if (s && t.startsWith(s)) t = t.slice(s.length).trim();
+  if (!/^(\d{1,9}|\d{1,3}(,\d{3}){1,2})(\.\d{1,2})?$/.test(t)) return null;
+  return Number(t.replace(/,/g, ''));
+}
+
+// "50", "50 boxes" or "12.5 kg" → { stock, unit }, or null
+function readStock(text) {
+  const m = String(text).trim().toLowerCase().match(/^(\d{1,9}(?:\.\d{1,3})?)\s*([a-z]*)\.?$/);
+  if (!m) return null;
+  const unit = m[2] ? Object.keys(UNIT_WORDS).find(u => UNIT_WORDS[u].includes(m[2])) : 'Pcs';
+  const stock = Number(m[1]);
+  return unit && (isMeasured(unit) || Number.isInteger(stock)) ? { stock, unit } : null;
+}
+
+async function shopBranches(db, shop) {
+  const snap = await db.collection('branches').where('tenantId', '==', shop.id).get();
+  return [...new Set(snap.docs.map(d => d.data().name).filter(n => n && n !== 'HQ'))].sort((a, b) => a.localeCompare(b));
+}
+
+const NEW_QUESTIONS = {
+  'new-cost': d => `What does one *${d.name}* cost you to buy? e.g. *0.90*`,
+  'new-price': d => `What do you sell *${d.name}* for? e.g. *1.20*`,
+  'new-stock': () => 'How many do you have in stock now?\n\nSend a number, e.g. *50*. For other units add the word, e.g. *12.5 kg* or *10 boxes*. Send *0* if you have none yet.',
+  'new-barcode': () => 'Send the *barcode* number, or *skip* if it has none.'
+};
+
+async function askNew(from, step, draft, deps) {
+  await setStockStep(from, { step, draft }, deps);
+  return deps.send.text(from, NEW_QUESTIONS[step](draft));
+}
+
+async function askNewName(from, branch, shop, deps) {
+  await setStockStep(from, { step: 'new-name', draft: { branch } }, deps);
+  return deps.send.text(from, `🆕 *Add product — ${branch}*\n\nSend the product's *name*.\n\nOr send everything in one message: name, cost price, selling price, stock. For example:\n*Bread, 0.90, 1.20, 50*\n\nSend *cancel* to stop.`);
+}
+
+async function newProductChoice(from, choice, step, shop, deps) {
+  if (choice === 'newx') {
+    await setStockStep(from, null, deps);
+    return deps.send.text(from, 'Cancelled. No product was added.\n\nSend *menu* for more.');
+  }
+  if (choice === 'newok') return saveNewProduct(from, step, shop, deps);
+
+  const branches = await shopBranches(deps.db, shop);
+  if (!branches.length) {
+    await setStockStep(from, null, deps);
+    return deps.send.text(from, 'This business has no shop yet. Add one in Steady Core POS under *Admin Settings* first, because every product belongs to a shop.');
+  }
+  // A shop tapped in the list, or "Add another", which stays in the same shop
+  const named = choice.startsWith('newbr:') ? branches.find(b => b === choice.slice(6)) : null;
+  if (named) return askNewName(from, named, shop, deps);
+  if (branches.length === 1) return askNewName(from, branches[0], shop, deps);
+
+  await setStockStep(from, { step: 'new-branch', branches }, deps);
+  const question = `🆕 *Add product — ${shop.name}*\n\nWhich shop is it for?`;
+  if (branches.length > MAX_MATCHES) {
+    return deps.send.text(from, `${question} Reply with a number:\n${branches.map((b, n) => `${n + 1}. ${b}`).join('\n')}`);
+  }
+  return deps.send.list(from, question, 'Shops', branches.map(b => ({ id: 'newbr:' + b, title: b.slice(0, 24), description: b.length > 24 ? b.slice(0, 72) : 'Add the product here' })));
+}
+
+async function newProductText(from, text, step, shop, deps) {
+  const t = text.toLowerCase().replace(/\s+/g, ' ').trim();
+  const draft = step.draft || {};
+  const say = message => deps.send.text(from, message);
+
+  if (step.step === 'new-branch') {
+    const names = step.branches || [];
+    const branch = names.find(b => b.toLowerCase() === t) || names.find(b => b.slice(0, 24).trim().toLowerCase() === t) || (/^\d+$/.test(t) ? names[Number(t) - 1] : null);
+    return branch ? askNewName(from, branch, shop, deps) : say('Choose a shop from the list, or type its name. Send *cancel* to stop.');
+  }
+
+  if (step.step === 'new-name') {
+    // The quick way. Commas can also be part of a name, so the last three parts must be numbers
+    const parts = text.split(',').map(p => p.trim());
+    if (parts.length >= 4) {
+      const [cost, price] = parts.slice(-3, -1).map(p => readMoney(p, shop.symbol));
+      const stock = readStock(parts[parts.length - 1]);
+      const name = parts.slice(0, -3).join(', ').replace(/\s+/g, ' ').trim();
+      if (name && name.length <= 100 && cost !== null && price !== null && stock) {
+        return askNew(from, 'new-barcode', { ...draft, name, cost, price, ...stock }, deps);
+      }
+      return say("I couldn't read that. Send: name, cost price, selling price, stock. For example:\n*Bread, 0.90, 1.20, 50*\n\nOr send only the name and I'll ask for the rest.");
+    }
+    const name = text.replace(/\s+/g, ' ').trim();
+    if (!name || name.length > 100 || /^\d+$/.test(name)) return say("Send the product's *name*, e.g. *Bread*. Send *cancel* to stop.");
+    return askNew(from, 'new-cost', { ...draft, name }, deps);
+  }
+
+  if (step.step === 'new-cost' || step.step === 'new-price') {
+    const amount = readMoney(text, shop.symbol);
+    if (amount === null) return say('Send just the price, e.g. *1.20*. Send *cancel* to stop.');
+    return step.step === 'new-cost'
+      ? askNew(from, 'new-price', { ...draft, cost: amount }, deps)
+      : askNew(from, 'new-stock', { ...draft, price: amount }, deps);
+  }
+
+  if (step.step === 'new-stock') {
+    const stock = readStock(text);
+    if (!stock) return say(`Send a number, e.g. *50*, *10 boxes* or *12.5 kg*. Only Kg, Litre and Metre can have parts.\n\nUnits: ${Object.keys(UNIT_WORDS).join(', ')}. Send *cancel* to stop.`);
+    return askNew(from, 'new-barcode', { ...draft, ...stock }, deps);
+  }
+
+  if (step.step === 'new-barcode') {
+    const barcode = ['skip', 'no', 'none', '-'].includes(t) ? '' : text.trim();
+    if (!text.trim() || /\s/.test(barcode) || barcode.length > 64) return say('Send the barcode number without spaces, or *skip*.');
+    return confirmNewProduct(from, { ...draft, barcode }, shop, deps);
+  }
+
+  if (['yes', 'y', '1', 'yes, save', 'save', 'ok'].includes(t)) return saveNewProduct(from, step, shop, deps);
+  if (['no', 'n', '2'].includes(t)) return newProductChoice(from, 'newx', step, shop, deps);
+  return say('Reply *yes* to save it, or *cancel*.');
+}
+
+async function confirmNewProduct(from, draft, shop, deps) {
+  const snap = await deps.db.collection('products').where('tenantId', '==', shop.id).get();
+  const here = snap.docs.map(d => d.data()).filter(p => p.branch === draft.branch);
+  const sameBarcode = draft.barcode && here.find(p => String(p.barcode || '') === draft.barcode);
+  if (sameBarcode) return deps.send.text(from, `That barcode is already used by *${sameBarcode.name}* in ${draft.branch}. Send another barcode, *skip*, or *cancel*.`);
+  const sameName = here.find(p => String(p.name || '').trim().toLowerCase() === draft.name.toLowerCase());
+
+  // The product's id is chosen now, so tapping "Yes, save" twice can't add it twice
+  const sku = 'SKU-' + randomUUID().replace(/-/g, '').slice(0, 9).toUpperCase();
+  await setStockStep(from, { step: 'new-confirm', sku, draft }, deps);
+  const money = amount => moneyText(amount, shop.symbol);
+  const total = Math.round(draft.stock * draft.cost * 100) / 100;
+  const lines = [`🆕 *${draft.name}* (${draft.branch})`, `Cost: ${money(draft.cost)}`, `Selling price: *${money(draft.price)}*`,
+    `Stock: ${qtyLabel(draft.stock, draft.unit)}`, `Barcode: ${draft.barcode || 'none'}`];
+  if (sameName) lines.push('', `⚠️ ${draft.branch} already has a *${sameName.name}*, with ${qtyLabel(sameName.stock, sameName.unit)} in stock. If this is the same product, cancel and use *Update stock*.`);
+  if (draft.price < draft.cost) lines.push('', '⚠️ The selling price is lower than the cost.');
+  if (total > 0) lines.push('', `It will also be recorded as a stock purchase of ${money(total)}, paid from the bank.`);
+  return deps.send.buttons(from, `${lines.join('\n')}\n\nSave this product?`,
+    [{ id: 'newok', title: 'Yes, save' }, { id: 'newx', title: 'Cancel' }], 'Reply *yes* to save it, or *cancel*.');
+}
+
+async function saveNewProduct(from, step, shop, deps) {
+  const { db, now } = deps;
+  const expired = () => deps.send.text(from, 'There is no product waiting to be saved. Send *menu* and pick *Add product* to start again.');
+  if (!step || step.step !== 'new-confirm') return expired();
+  const { draft, sku } = step;
+  const linkRef = db.collection('waLinks').doc(from);
+  const result = await db.runTransaction(async tx => {
+    const link = await tx.get(linkRef);
+    const waiting = link.exists ? link.data().stockStep : null;
+    if (!waiting || waiting.sku !== sku || waiting.step !== 'new-confirm') return 'expired'; // already saved by another tap
+    if (draft.barcode) {
+      const same = await tx.get(db.collection('products').where('tenantId', '==', shop.id).where('barcode', '==', draft.barcode));
+      if (same.docs.some(d => d.data().branch === draft.branch)) return 'barcode';
+    }
+    const user = `WhatsApp +${from}`;
+    tx.set(db.collection('products').doc(sku), {
+      name: draft.name, barcode: draft.barcode, category: 'General', unit: draft.unit, costPrice: draft.cost, price: draft.price, photo: '',
+      stock: draft.stock, branch: draft.branch, tenantId: shop.id, addedBy: user, dateAdded: now
+    });
+    tx.set(db.collection('stockLog').doc(), {
+      date: now, type: 'New product', sku, itemName: draft.name, change: draft.stock, branch: draft.branch, tenantId: shop.id, user
+    });
+    const total = Math.round(draft.stock * draft.cost * 100) / 100;
+    if (total > 0) {
+      tx.set(db.collection('finance').doc(), {
+        date: now, type: 'Inventory Purchase', amount: total, paidFrom: 'Bank',
+        description: `Stock Purchase: ${draft.stock}x ${draft.name}`, branch: draft.branch, tenantId: shop.id, user
+      });
+    }
+    tx.update(linkRef, { stockStep: null });
+    return 'saved';
+  });
+  if (result === 'expired') return expired();
+  if (result === 'barcode') {
+    await setStockStep(from, { step: 'new-barcode', draft }, deps);
+    return deps.send.text(from, 'That barcode was just used for another product. Send another barcode, *skip*, or *cancel*.');
+  }
+  return deps.send.buttons(from, `✅ *${draft.name}* was added to *${draft.branch}*, with ${qtyLabel(draft.stock, draft.unit)} in stock.\n\nIts category is General. You can change that or add a photo in Steady Core POS.`,
+    [{ id: 'newbr:' + draft.branch, title: 'Add another' }, { id: 'menu', title: 'Menu' }],
+    'Send *add another* for the next product, or *menu*.');
 }
 
 // ---------- Shift reports (sent by netlify/functions/shift-notify.mjs) ----------
@@ -509,13 +706,15 @@ function helpText(shop) {
     `ℹ️ *How this works — ${shop.name}*`,
     '',
     'Send any message to get the menu, then tap *Reports* and pick one. You can also type a number:',
-    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys · 6 Update stock · 8 Disconnect',
+    '1 Today\'s sales · 2 Last 7 days · 3 Low stock · 4 Debtors · 5 Laybys · 6 Update stock · 7 Add product · 9 Disconnect',
     '',
     'The figures come straight from Steady Core POS, the same as the dashboard. Sales made offline appear once the till uploads them.',
     '',
     '*Shift reports:* when a cashier opens or closes a shift, the report is sent here. WhatsApp only lets us send it if you have messaged this assistant in the last 24 hours, so send any message once a day to keep them coming.',
     '',
     '*Update stock:* add stock you received or correct a count. Every change is saved in the product\'s stock history with this phone\'s number.',
+    '',
+    '*Add product:* add a new product with its prices and stock. Answer one question at a time, or send it all in one message.',
     '',
     'To stop getting reports on this phone, pick *Disconnect this phone* from the menu, or remove it in the POS under *Admin Settings → WhatsApp*.'
   ].join('\n');
