@@ -5386,32 +5386,36 @@ async function flushShiftNotify() {
   const user = firebase.auth().currentUser;
   if (shiftNotifyRunning || !navigator.onLine || !user) return;
   shiftNotifyRunning = true;
-  const keep = [];
+  const list = readShiftNotify();
+  const done = new Set(list.filter(item => Date.now() - item.at > 3 * 24 * 60 * 60 * 1000).map(item => item.id)); // too old to be news
   try {
     const token = await user.getIdToken();
-    for (const item of readShiftNotify()) {
-      if (Date.now() - item.at > 3 * 24 * 60 * 60 * 1000) continue; // too old to be news
+    for (const item of list) {
+      if (done.has(item.id)) continue;
       try {
         const res = await fetch('/api/shift-notify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
           body: JSON.stringify({ entryId: item.id })
         });
-        // 404: not uploaded yet. 502 and the like: the server had trouble. Either way, try again later.
-        if (res.status === 404 || (res.status >= 500 && res.status !== 503)) keep.push(item);
+        // 404: not uploaded yet. 401: the sign-in needs renewing. 502 and the like: the server or
+        // WhatsApp had trouble. In each case, try again later.
+        if (![401, 404].includes(res.status) && (res.status < 500 || res.status === 503)) done.add(item.id);
       } catch (e) {
-        keep.push(item);
+        // No connection: it stays on the list
       }
     }
   } catch (e) {
     console.warn('Could not send shift reports to WhatsApp yet:', e.message);
-    keep.push(...readShiftNotify());
   } finally {
-    try { localStorage.setItem(SHIFT_NOTIFY_KEY, JSON.stringify(keep)); } catch (e) {}
     shiftNotifyRunning = false;
   }
+  // Read again: a shift may have been opened or closed while the others were being sent
+  const left = readShiftNotify().filter(item => !done.has(item.id));
+  try { localStorage.setItem(SHIFT_NOTIFY_KEY, JSON.stringify(left)); } catch (e) {}
   clearTimeout(shiftNotifyTimer);
-  if (keep.length) shiftNotifyTimer = setTimeout(flushShiftNotify, 60 * 1000);
+  const isNew = left.some(item => !list.some(sent => sent.id === item.id));
+  if (left.length) shiftNotifyTimer = setTimeout(flushShiftNotify, isNew ? 1000 : 60 * 1000);
 }
 
 window.addEventListener('online', () => setTimeout(flushShiftNotify, 5000));

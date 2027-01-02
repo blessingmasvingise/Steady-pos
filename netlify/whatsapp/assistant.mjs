@@ -86,6 +86,7 @@ export async function handleMessage(message, deps) {
   }
 
   const shop = { id: link.tenantId, name: tenant.businessName || 'your shop', symbol: await currencySymbol(deps.db, link.tenantId) };
+  if ((link.missedShifts || []).length) await sendMissedShifts(from, shop, deps);
 
   // In the middle of changing stock, what they type belongs to that (unless they ask for the menu)
   if (choice.startsWith('stk') || choice === 'stock') return stockChoice(from, choice, stockStep, shop, deps);
@@ -689,6 +690,63 @@ export function shiftReportText(entry, shop, tz) {
   ].join('\n');
 }
 
+// Reports that couldn't be sent to a phone wait in its `missedShifts` (record ids, oldest first)
+// until it next messages the assistant, or the till's retry gets through. Whoever sends one takes
+// it off the list first, so it isn't sent twice, and puts it back if sending fails.
+const MAX_MISSED = 20;
+const REPORT_BREAK = '\n\n— — —\n\n';
+
+export function addMissedShifts(db, phone, tenantId, ids) {
+  return db.runTransaction(async tx => {
+    const ref = db.collection('waLinks').doc(phone);
+    const snap = await tx.get(ref);
+    if (!snap.exists || snap.data().tenantId !== tenantId) return; // disconnected meanwhile
+    const list = [...new Set([...(snap.data().missedShifts || []), ...ids])];
+    tx.update(ref, { missedShifts: list.slice(-MAX_MISSED) });
+  });
+}
+
+// Takes one report (id), or all of them, off a phone's list. Returns the ids it took.
+export function takeMissedShifts(db, phone, tenantId, id) {
+  return db.runTransaction(async tx => {
+    const ref = db.collection('waLinks').doc(phone);
+    const snap = await tx.get(ref);
+    const list = snap.exists && snap.data().tenantId === tenantId ? snap.data().missedShifts || [] : [];
+    const taken = id ? list.filter(x => x === id) : list;
+    if (taken.length) tx.update(ref, { missedShifts: list.filter(x => !taken.includes(x)) });
+    return taken;
+  });
+}
+
+// Never stops the answer to what they asked: a problem here is only logged
+async function sendMissedShifts(from, shop, { db, send, tz }) {
+  let waiting = [];
+  try {
+    waiting = await takeMissedShifts(db, from, shop.id);
+    const snaps = await Promise.all(waiting.map(id => db.collection('finance').doc(id).get()));
+    const reports = snaps.filter(s => s.exists && s.data().tenantId === shop.id)
+      .map(s => ({ id: s.id, entry: s.data() }))
+      .sort((a, b) => toDate(a.entry.date) - toDate(b.entry.date));
+    waiting = reports.map(r => r.id);
+    // Several reports share a message, up to WhatsApp's 4096 characters
+    const messages = [];
+    for (const r of reports) {
+      const text = shiftReportText(r.entry, shop, tz).replace(/\n\nSend \*menu\*[^\n]*$/, '');
+      const last = messages[messages.length - 1];
+      if (last && last.text.length + text.length < 3800) { last.text += REPORT_BREAK + text; last.ids.push(r.id); }
+      else messages.push({ text, ids: [r.id] });
+    }
+    if (messages.length) messages[0].text = `📬 *While you were away:* ${reports.length} shift report${reports.length === 1 ? '' : 's'}\n\n${messages[0].text}`;
+    for (const m of messages) {
+      await send.text(from, m.text);
+      waiting = waiting.filter(id => !m.ids.includes(id));
+    }
+  } catch (e) {
+    console.error('Could not send missed shift reports to', from, e.message);
+    if (waiting.length) await addMissedShifts(db, from, shop.id, waiting).catch(err => console.error(err.message));
+  }
+}
+
 // ---------- Texts ----------
 function notLinkedText() {
   return [
@@ -710,7 +768,7 @@ function helpText(shop) {
     '',
     'The figures come straight from Steady Core POS, the same as the dashboard. Sales made offline appear once the till uploads them.',
     '',
-    '*Shift reports:* when a cashier opens or closes a shift, the report is sent here. WhatsApp only lets us send it if you have messaged this assistant in the last 24 hours, so send any message once a day to keep them coming.',
+    '*Shift reports:* when a cashier opens or closes a shift, the report is sent here. WhatsApp only lets us send it if you have messaged this assistant in the last 24 hours, so send any message once a day to get them straight away. Any you miss arrive the next time you message.',
     '',
     '*Update stock:* add stock you received or correct a count. Every change is saved in the product\'s stock history with this phone\'s number.',
     '',
