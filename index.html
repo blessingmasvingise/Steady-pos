@@ -2170,7 +2170,7 @@
             <button class="settings-tab" onclick="openSettingsTab('set-staff', this)">👥 Staff &amp; Roles</button>
             <button class="settings-tab" id="tab-set-credit" onclick="openSettingsTab('set-credit', this)">💳 Credit Packages</button>
             <button class="settings-tab" onclick="openSettingsTab('set-currency', this)">💱 Global Currency</button>
-            <button class="settings-tab" onclick="openSettingsTab('set-documents', this); fillShopDetailsForm();">📄 Invoice Details</button>
+            <button class="settings-tab" id="tab-set-documents" onclick="openSettingsTab('set-documents', this); fillShopDetailsForm();">📄 Invoice Details</button>
             <button class="settings-tab" id="tab-set-whatsapp" onclick="openSettingsTab('set-whatsapp', this); loadWhatsAppPanel();">📱 WhatsApp</button>
             <button class="settings-tab" onclick="openSettingsTab('set-tills', this); loadTillsPanel();">🖥️ Tills &amp; Devices</button>
             <button class="settings-tab" onclick="openBilling()">💎 Plan &amp; Billing</button>
@@ -2589,7 +2589,7 @@
               <div><label for="saEditPaidUntil">Paid until (trial end on a trial)</label><input type="date" id="saEditPaidUntil"></div>
               <div><label for="saEditExempt" style="display: flex; gap: 8px; align-items: center; text-transform: none; font-size: 0.9rem; margin-top: 38px;"><input type="checkbox" id="saEditExempt" style="width: auto;"> No charge (never locks)</label></div>
               <div class="sa-full" id="saEditReasonWrap"><label for="saEditReason">Reason for suspension (shown to the shop)</label><input type="text" id="saEditReason"></div>
-              <div class="sa-full"><label for="saEditProduction">Production module</label>
+              <div class="sa-full"><label for="saEditProduction">Production module (shops registered from 3 Jan 2027 need the Pro plan)</label>
                 <select id="saEditProduction">
                   <option value="">Off</option>
                   <option value="manufacturing">On: manufacturing (detergents, soap, juice...)</option>
@@ -2756,7 +2756,7 @@
           <button type="button" class="pos-back-btn" onclick="closeSaleComplete(false)">Cancel Printing</button>
           <button type="button" class="btn-primary" id="printReceiptBtn" onclick="closeSaleComplete(true)">Print Receipt</button>
         </div>
-        <button type="button" class="btn-quote" onclick="closeSaleComplete('invoice')">📄 Print A4 Invoice</button>
+        <button type="button" class="btn-quote" id="saleInvoiceBtn" onclick="closeSaleComplete('invoice')">📄 Print A4 Invoice</button>
       </div>
     </div>
 

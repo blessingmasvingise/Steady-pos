@@ -39,21 +39,26 @@ What it does:
 - *Works offline*: keeps selling when the internet goes off and uploads by itself when it is back.
 - *Inventory*: current stock per branch, stock history, restocking and stock counts.
 - *Sales history and Dashboard*: what sold, when and by whom.
-- *Staff PINs and roles*: Admin, Manager and Cashier. Cashiers see only selling, laybys and debtors; they can't see stock levels, sales history or what the till should hold.
+- *Staff PINs and roles*: Admin, Manager and Cashier. There is no limit on the number of staff. Cashiers see only selling, quotations, invoices, laybys and debtors; they can't see stock levels, sales history or what the till should hold.
 - *Shifts and cash-ups*: the cashier declares the opening cash and counts the cash at the end without seeing the expected amount. The owner gets a shift report showing over or short. This stops cashiers from pocketing extra cash.
 - *Several tills and branches*: link extra devices as tills; one owner account runs many branches.
+- *Quotations and invoices*: numbered A4 invoices with the shop's logo, TIN/VAT number and bank or EcoCash details; unpaid and overdue invoices are tracked. They are not ZIMRA fiscal invoices and VAT is not calculated.
 - *Finance & Till*: cash in and out, expenses, bank, and profit and loss.
 - *Debtors, laybys and credit sales*: with deposits, and the owner can set the most a cashier may give on credit.
 - *Creditors*: supplier bills.
 - *Interbranch transfers*: move stock between branches.
+- *Human Resources*: employees, payslips, payroll and leave.
+- *Production*: raw materials, recipes and batches for manufacturers, or a poultry farm version for broilers and layers. Steady Core switches it on for the shop on request.
+- *Branch comparison report*: how the branches are doing side by side.
 - *AI Insights*: plain-language advice from the shop's own sales figures.
 - *WhatsApp reports assistant*: the owner gets sales reports, shift open and close reports, and can update stock, all from WhatsApp.
 
 # Plans and prices (USD, per branch, for ${PERIOD_DAYS} days)
-- *Starter* ${usd(PLANS.starter.price)}: Point of Sale and receipts, Inventory, Sales history, Dashboard, staff PINs, shifts, offline mode.
-- *Business* ${usd(PLANS.business.price)}: everything in Starter, plus Finance & Till, debtors, laybys and credit sales, creditors (supplier bills) and interbranch transfers.
-- *Pro* ${usd(PLANS.pro.price)}: everything in Business, plus AI Insights and the WhatsApp reports assistant.
-Price is per branch: for example, 2 branches on Business cost ${usd(PLANS.business.price * 2)} for ${PERIOD_DAYS} days. There is no setup fee and no contract; they pay for each ${PERIOD_DAYS}-day period. If they don't renew, the shop can still sell for ${GRACE_DAYS} more days, then it locks until they pay. Their data is kept.
+- *Starter* ${usd(PLANS.starter.price)}: Point of Sale and receipts, Inventory, Sales history, Dashboard, shifts and shift reports, sales and stock reports, offline mode.
+- *Business* ${usd(PLANS.business.price)}: everything in Starter, plus quotations and invoices, Finance & Till with profit and loss, debtors, laybys and credit sales, creditors (supplier bills) and interbranch transfers.
+- *Pro* ${usd(PLANS.pro.price)}: everything in Business, plus the WhatsApp reports assistant, AI Insights, Human Resources, the branch comparison report, and Production on request.
+Every plan has unlimited staff: they pay per branch, not per person.
+Price is per branch: for example, 2 branches on Business cost ${usd(PLANS.business.price * 2)} for ${PERIOD_DAYS} days. There is no setup fee and no contract; they pay for each ${PERIOD_DAYS}-day period. Shops that registered before 3 January 2027 keep the features they already had; if an existing customer asks what their plan includes, hand over to Blessing. If they don't renew, the shop can still sell for ${GRACE_DAYS} more days, then it locks until they pay. Their data is kept.
 
 # Free trial
 Every new shop gets a *${TRIAL_DAYS}-day free trial with every feature switched on* (like Pro). No payment is needed to start. When the trial ends they choose a plan.

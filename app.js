@@ -388,9 +388,9 @@ async function signOutShopAccount(force) {
 // netlify/billing/plans.mjs: change both together.
 
 const STEADY_PLANS = {
-  starter:  { name: 'Starter',  price: 10, features: ['Point of Sale & receipts', 'Inventory', 'Sales history', 'Dashboard', 'Staff PINs & offline mode'] },
-  business: { name: 'Business', price: 18, features: ['Everything in Starter', 'Finance & Till', 'Debtors, laybys & credit sales', 'Creditors (supplier bills)', 'Interbranch transfers'] },
-  pro:      { name: 'Pro',      price: 25, features: ['Everything in Business', 'AI Insights', 'WhatsApp reports assistant'] }
+  starter:  { name: 'Starter',  price: 10, features: ['Point of Sale & receipts', 'Inventory, with Edit Many', 'Sales history & dashboard', 'Cashier shifts & shift reports', 'Sales & stock reports', 'Works offline', 'Unlimited staff'] },
+  business: { name: 'Business', price: 18, features: ['Everything in Starter', 'Quotations & invoices, with your logo and bank details', 'Finance & Till, profit & loss', 'Debtors, laybys & credit sales', 'Creditors (supplier bills)', 'Interbranch transfers'] },
+  pro:      { name: 'Pro',      price: 25, features: ['Everything in Business', 'WhatsApp reports assistant', 'AI Insights', 'Human Resources: payslips, payroll & leave', 'Branch comparison report', 'Production (manufacturing or poultry), on request'] }
 };
 const TRIAL_DAYS = 5;
 const GRACE_DAYS = 3;
@@ -400,11 +400,28 @@ const DAY_MS = 86400000;
 // The screens each plan opens. Screens not listed here (Super Admin) are not part of any plan.
 const PLAN_VIEWS = {
   starter: ['dashboard', 'pos', 'inventory', 'history', 'settings'],
-  business: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors'],
-  pro: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors', 'insights', 'hr']
+  business: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'quotes', 'invoices', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors'],
+  pro: ['dashboard', 'pos', 'inventory', 'history', 'settings', 'quotes', 'invoices', 'finance', 'pnl', 'transfers', 'debtors', 'laybys', 'creditors', 'insights', 'hr']
 };
-// Smaller pieces: 'credit' = layby and credit sales at the till and Credit Packages; 'whatsapp' = the assistant
-const PLAN_EXTRAS = { starter: [], business: ['credit'], pro: ['credit', 'whatsapp'] };
+// Smaller pieces: 'credit' = layby and credit sales at the till and Credit Packages; 'whatsapp' = the assistant;
+// 'branches' = the branch comparison report; 'production' = the Production screen, for shops it is switched on for
+const PLAN_EXTRAS = { starter: [], business: ['credit'], pro: ['credit', 'whatsapp', 'branches', 'production'] };
+
+// The plans changed on 3 January 2027. Shops that registered before then keep, on top of the lists
+// above, what their plan had until that day, also after they renew or change plan.
+const PLANS_CHANGED_AT = Date.parse('2027-01-03T00:00:00+02:00');
+const PLAN_KEPT = {
+  starter: ['quotes', 'invoices', 'production'],
+  business: ['quotes', 'invoices', 'production', 'branches'],
+  pro: []
+};
+function keepsOldPlan(t) {
+  const registered = saDate(t && t.createdAt);
+  return !registered || registered.getTime() < PLANS_CHANGED_AT; // the oldest records have no date
+}
+function planKeeps(plan, item) {
+  return PLAN_KEPT[plan].includes(item) && keepsOldPlan(currentTenant);
+}
 // The cheapest plan that has each screen or piece, for the "upgrade" message
 function planNeededFor(item) {
   return ['starter', 'business', 'pro'].find(p => PLAN_VIEWS[p].includes(item) || PLAN_EXTRAS[p].includes(item)) || 'pro';
@@ -440,12 +457,12 @@ function activePlanId() {
 
 function planAllowsView(view) {
   const plan = activePlanId();
-  return !plan || !PLAN_VIEWS.pro.includes(view) || PLAN_VIEWS[plan].includes(view);
+  return !plan || !PLAN_VIEWS.pro.includes(view) || PLAN_VIEWS[plan].includes(view) || planKeeps(plan, view);
 }
 
 function planAllows(extra) {
   const plan = activePlanId();
-  return !plan || PLAN_EXTRAS[plan].includes(extra);
+  return !plan || PLAN_EXTRAS[plan].includes(extra) || planKeeps(plan, extra);
 }
 
 // switchView asks this first: true means "not on this plan", and the upgrade offer is shown
@@ -520,6 +537,9 @@ function applyPlanToUI() {
   if (creditTab) creditTab.classList.toggle('plan-locked', !planAllows('credit'));
   const waTab = document.getElementById('tab-set-whatsapp');
   if (waTab) waTab.classList.toggle('plan-locked', !planAllows('whatsapp'));
+  ['quoteBtn', 'invoiceBtn', 'saleInvoiceBtn', 'tab-set-documents'].forEach(id => {
+    document.getElementById(id).classList.toggle('plan-locked', !planAllowsView('invoices'));
+  });
   const prodNav = document.getElementById('nav-production');
   if (prodNav) {
     prodNav.style.display = canOpenProduction() ? 'block' : 'none';
@@ -588,7 +608,8 @@ function openBilling(opts = {}) {
     grace: `Your plan ended on ${saFmtDate(s.end)}. Pay within ${s.daysLeft} day${s.daysLeft === 1 ? '' : 's'} to keep using Steady Core POS.`,
     expired: 'Your plan has ended. Pay to open Steady Core POS again: your products, sales and staff are all kept.'
   }[s.kind] || 'Choose a plan for your shop.';
-  document.getElementById('billCurrent').textContent = now + ' Prices are per branch, for 30 days.';
+  document.getElementById('billCurrent').textContent = now + ' Prices are per branch, for 30 days.' +
+    (currentTenant && keepsOldPlan(currentTenant) ? ' Your shop joined before the plans changed, so it keeps Quotations and Invoices on every plan.' : '');
 
   stopBillPolling();
   billSetBusy(false);
@@ -3715,7 +3736,7 @@ function renderHistory() {
     { head: 'Total', cls: 'inv-num hist-total', cell: s => `<strong>${money(s.totalAmount)}</strong>` },
     { head: 'Actions', cls: 'inv-actions no-print', cell: s => `
       <button type="button" onclick="reprintReceipt('${escapeHtml(s.id)}')">Receipt</button>
-      <button type="button" onclick="printHistoryInvoice('${escapeHtml(s.id)}')">Invoice</button>
+      ${planAllowsView('invoices') ? `<button type="button" onclick="printHistoryInvoice('${escapeHtml(s.id)}')">Invoice</button>` : ''}
       ${canVoidSales() && !s.voided ? `<button type="button" class="inv-delete" onclick="openVoidModal('${escapeHtml(s.id)}')">Void</button>` : ''}` }
   );
 
@@ -7431,7 +7452,7 @@ const REPORTS = {
   credits:  { title: 'Credit sales owed',       dated: false, needs: 'credit' },
   laybys:   { title: 'Laybys',                  dated: false, needs: 'credit' },
   arrears:  { title: 'Accounts in arrears',     dated: false, needs: 'credit' },
-  branches: { title: 'Branch comparison',       dated: true,  needs: 'finance' }
+  branches: { title: 'Branch comparison',       dated: true,  needs: 'branches' }
 };
 let currentReport = 'sales';
 let reportLoadId = 0;
@@ -7440,7 +7461,7 @@ let reportTables = []; // what the CSV download saves: [{ title, head: [...], ro
 function reportAllowed(key) {
   const needs = REPORTS[key].needs;
   if (needs === 'finance') return planAllowsView('finance');
-  if (needs === 'credit') return planAllows('credit');
+  if (needs === 'credit' || needs === 'branches') return planAllows(needs);
   return true;
 }
 
@@ -7454,7 +7475,9 @@ function openReports() {
 
 function pickReport(key) {
   if (!reportAllowed(key)) {
-    offerUpgrade(REPORTS[key].needs === 'credit' ? 'debtors' : 'finance');
+    const needs = REPORTS[key].needs;
+    // Shops from before the plans changed get the branch comparison with Business
+    offerUpgrade(needs === 'credit' ? 'debtors' : needs === 'branches' && !keepsOldPlan(currentTenant) ? 'branches' : 'finance');
     return;
   }
   currentReport = key;
@@ -9123,7 +9146,7 @@ function productionMode() {
 }
 
 function canOpenProduction() {
-  return ['manufacturing', 'poultry'].includes(productionMode()) && canManageStock();
+  return ['manufacturing', 'poultry'].includes(productionMode()) && planAllows('production') && canManageStock();
 }
 
 function prodBranch() {
